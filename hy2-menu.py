@@ -17,6 +17,8 @@ TEMP = ROOT / "temp"
 FIREWALL = ROOT / "manual-guard/state.json"
 TEMPLATES = Path("/var/lib/hy2jieshu/templates.json")
 PORTBW = Path("/var/lib/portbw-tbf/policies.json")
+MAIN_LINK = Path("/root/hy2_main_url.txt")
+ACTIVE_SUBSCRIPTION = Path("/root/hy2_active_subscription_base64.txt")
 QUOTA_STATUS = {"active": "正常", "exhausted": "用尽", "stale": "防护异常", "none": "未启用"}
 SERVICE_STATUS = {"active": "运行", "inactive": "停止", "failed": "故障",
                   "activating": "启动中", "deactivating": "停止中"}
@@ -168,15 +170,14 @@ def subscriptions(api):
                 or (node["landing"] == "nat" and node["wg"] != "健康")
                 or (node["tag"] != "hy2" and int(node["meta"]["EXPIRE_EPOCH"]) <= time.time())):
             continue
-        path = Path("/root/hy2_main_url.txt") if node["tag"] == "hy2" else node["path"].with_suffix(".url")
+        path = MAIN_LINK if node["tag"] == "hy2" else node["path"].with_suffix(".url")
         if path.is_file():
             links.extend(line for line in path.read_text(encoding="utf-8").splitlines()
-                         if line.startswith("hysteria2://"))
+                         if line.startswith(("hy2://", "hysteria2://")))
     body = "\n".join(links)
-    output = Path("/root/hy2_active_subscription_base64.txt")
-    api.atomic(output, base64.b64encode(body.encode()) + b"\n")
+    api.atomic(ACTIVE_SUBSCRIPTION, base64.b64encode(body.encode()) + b"\n")
     print(body or "当前没有有效节点。")
-    print(f"Base64 订阅文件 {output}")
+    print(f"Base64 订阅文件 {ACTIVE_SUBSCRIPTION}")
 
 
 def resets(api):

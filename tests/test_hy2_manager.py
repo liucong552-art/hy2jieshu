@@ -1,5 +1,8 @@
 """Exercise deployment changes without touching systemd or host paths."""
+import base64
+from contextlib import redirect_stdout
 import importlib.util
+from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -9,6 +12,9 @@ SOURCE = Path(__file__).resolve().parents[1] / "hy2jieshu.py"
 spec = importlib.util.spec_from_file_location("installer", SOURCE)
 manager = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(manager)
+menu_spec = importlib.util.spec_from_file_location("menu", SOURCE.with_name("hy2-menu.py"))
+menu = importlib.util.module_from_spec(menu_spec)
+menu_spec.loader.exec_module(menu)
 
 
 class DeploymentTest(unittest.TestCase):
@@ -60,3 +66,23 @@ class DeploymentTest(unittest.TestCase):
                 manager.start(["socks5"])
         self.assertFalse(manager.PENDING.exists())
         install.assert_not_called()
+
+    def test_subscription_preserves_native_scheme_and_skips_exhausted_nodes(self):
+        root = Path(self.temp.name)
+        main = root / "main.url"
+        main.write_text("hy2://main.example\n")
+        temp = root / "test.url"
+        temp.write_text("hysteria2://temp.example\n")
+        nodes = [
+            dict(tag="hy2", listening="yes", quota="未启用", access="", landing="local"),
+            dict(tag="temp", listening="yes", quota="正常", access="", landing="local",
+                 path=temp.with_suffix(".env"), meta={"EXPIRE_EPOCH": "9999999999"}),
+            dict(tag="exhausted", listening="yes", quota="用尽", access="", landing="local",
+                 path=root / "not-read.env"),
+        ]
+        output = root / "subscription.txt"
+        with patch.object(menu, "MAIN_LINK", main), patch.object(menu, "ACTIVE_SUBSCRIPTION", output), \
+                patch.object(menu, "snapshot", return_value=nodes), redirect_stdout(StringIO()):
+            menu.subscriptions(manager)
+        self.assertEqual(base64.b64decode(output.read_bytes()),
+                         b"hy2://main.example\nhysteria2://temp.example")
