@@ -426,11 +426,23 @@ def wg_menu(api):
         endpoint = prompt(label)
         api.run("hy2-wg", "pair", name, *([flag, endpoint] if endpoint else []))
 
+    def replace():
+        state = json.loads(api.run("jieshu-wg", "status", "wg-nat", "--json", capture=True))
+        current = next((peer for peer in state["peers"] if peer["name"] == "gateway"), None)
+        if current is None:
+            raise ValueError("请先登记 WireGuard 网关。")
+        key = prompt("新网关公钥", current["key"])
+        previous = f"{current['host']}:{current['port']}" if current["host"] else "-"
+        endpoint = prompt("新 NAT 地址:端口（被动模式填 -）", previous)
+        if confirm("修改网关后将重新核对 WireGuard 握手与出口"):
+            api.run("hy2-wg", "replace", current["key"], key, state["address"], endpoint)
+
     run_choice("WireGuard 出口管理", [
         ("查看状态", lambda: api.run("hy2-wg", "status")),
         ("双端登记", pair),
         ("协调 Peer 与接口", lambda: api.run("hy2-wg", "reconcile")),
         ("出口与握手检查", lambda: api.run("hy2-wg", "health")),
+        ("在线修改网关", replace),
         ("删除网关", lambda: api.run("hy2-wg", "delete", prompt("确认删除的网关公钥"))
          if confirm("删除网关会中断此 VPS 的 WG 出口") else None),
     ])
