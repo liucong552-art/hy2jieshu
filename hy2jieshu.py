@@ -51,9 +51,16 @@ COMPONENTS = {
 }
 GROUP = {"hy2", "wg", "traffic", "guard", "abuse"}
 VERSION = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+(?:[-.][A-Za-z0-9.-]+)?\Z")
+RELEASE_MANIFEST = "release-files.json"
+MENU_FILES = {"hy2-menu.py", "hy2-menu-data.py", "hy2-menu-views.py", "hy2-menu-admin.sh",
+              "hy2-socks-history.py", "hy2-socks-whitelist.py"}
 
 
 class Failure(Exception):
+    pass
+
+
+class InvalidRelease(Failure):
     pass
 
 
@@ -122,15 +129,45 @@ def digest(path):
 
 
 def verify_release(directory):
-    index = read(directory / ".fingerprints.json")
-    if not index or any(not (directory / name).is_file() or (directory / name).is_symlink()
-                        or digest(directory / name) != sha for name, sha in index.items()):
-        raise Failure("发布目录源码指纹不匹配。")
-    manifest = read(directory / "shared-components.json")
-    for item in manifest["files"]:
-        path = directory / item["path"]
-        if item["path"] in index and digest(path) != item["sha256"]:
-            raise Failure(f"复用组件 SHA256 不匹配：{path.name}")
+    def metadata(name):
+        path = directory / name
+        if path.is_symlink() or not path.is_file():
+            raise InvalidRelease(f"缓存缺少有效的 {name}。")
+        return read(path)
+
+    try:
+        files = metadata(RELEASE_MANIFEST)["files"]
+        if (not isinstance(files, list) or any(not isinstance(name, str) or
+                not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]*", name) for name in files)):
+            raise InvalidRelease("发布文件清单无效。")
+        required = {"hy2jieshu.py", "hy2jieshu.sh", "shared-components.json"} | MENU_FILES
+        required.update(name for _, sources, _ in COMPONENTS.values() for name in sources)
+        names = set(files)
+        if len(names) != len(files) or RELEASE_MANIFEST in names or not required <= names:
+            raise InvalidRelease("发布文件清单缺少必要文件或含有重复文件。")
+        index = metadata(".fingerprints.json")
+        if not isinstance(index, dict) or index.keys() != names | {RELEASE_MANIFEST}:
+            raise InvalidRelease("缓存索引未覆盖完整发布包。")
+        for name, sha in index.items():
+            path = directory / name
+            if path.is_symlink() or not path.is_file() or digest(path) != sha:
+                raise InvalidRelease(f"发布目录源码指纹不匹配：{name}")
+        for item in metadata("shared-components.json")["files"]:
+            if item["path"] in index and index[item["path"]] != item["sha256"]:
+                raise InvalidRelease(f"复用组件 SHA256 不匹配：{item['path']}")
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        raise InvalidRelease(f"无法核对发布缓存：{error}") from error
+
+
+def recover_release(argv):
+    # Already-installed older loaders only copied a fixed subset of the new
+    # archive. Fetch this exact commit's loader rather than using an incomplete
+    # or mismatched copy from that cache.
+    with tempfile.TemporaryDirectory(prefix="hy2jieshu-recover.") as temporary:
+        bootstrap = Path(temporary) / "hy2jieshu.sh"
+        run("curl", "--proto", "=https", "-fsSL", "--retry", "3", "--connect-timeout", "10", "--max-time", "45",
+            f"https://raw.githubusercontent.com/liucong552-art/hy2jieshu/{REF}/hy2jieshu.sh", "-o", bootstrap)
+        run("bash", bootstrap, "--ref", REF, *argv)
 
 
 def fingerprint(name):
@@ -354,12 +391,13 @@ def start(requested, args=None):
         continue_plan(plan)
 
 
-def status():
+def status(render=None):
     versions = read(VERSIONS)
     states = {"hy2": "hy2.service", "wg": "wg-quick@wg-nat.service",
               "traffic": "hy2-traffic.timer", "portbw": "portbw-tbf.service",
               "socks5": "socks5-watch.timer"}
-    print(f"hy2jieshu {REF}")
+    print(f"\nhy2jieshu 提交 {REF}" if render else f"hy2jieshu {REF}")
+    rows = []
     for name, (label, _, _) in COMPONENTS.items():
         record = versions.get(name)
         if record:
@@ -369,11 +407,25 @@ def status():
                 health = "防护生效" if result.returncode == 0 else "防护异常"
             if record["installed"] != signatures(name):
                 health = "已安装文件有变更"
-            print(f"  {label}  {health}  {record['sha'][:12]}  SHA256 {record['fingerprint']}")
+            if render:
+                rows.append((label, "未运行或待配置" if health == "未运行" else health, record["sha"][:12]))
+            else:
+                print(f"  {label}  {health}  {record['sha'][:12]}  SHA256 {record['fingerprint']}")
         elif installed(name):
-            print(f"  {label}  独立安装或待续办")
+            if render:
+                health = "未运行或待配置" if name in states and not is_active(states[name]) else "已安装"
+                rows.append((label, health, "独立安装"))
+            else:
+                print(f"  {label}  独立安装或待续办")
+    if render:
+        if rows:
+            render(("组件", "状态", "安装版本"), rows)
+        else:
+            print("尚未安装组件。")
     plan = read(PENDING)
-    if plan:
+    if plan and render:
+        print(f"  有待续办计划  {plan['ref'][:12]}  可继续安装")
+    elif plan:
         print(f"  待续办 {plan['ref']}   " + "、".join(plan["remaining"]))
 
 
@@ -388,9 +440,23 @@ def resume():
             return
     if not re.fullmatch(r"[a-f0-9]{40}", plan["ref"]):
         raise Failure("待办计划的固定版本无效。")
-    directory = RELEASES / plan["ref"]
-    verify_release(directory)
-    os.execv(sys.executable, [sys.executable, "-I", str(directory / "hy2jieshu.py"), "resume"])
+    script("hy2jieshu.sh", "--ref", plan["ref"], "resume")
+
+
+def review_update():
+    if PENDING.exists():
+        raise Failure("请先完成或取消待办计划。")
+    versions = read(VERSIONS)
+    changed = [label for name, (label, _, _) in COMPONENTS.items()
+               if name in versions and versions[name]["fingerprint"] != fingerprint(name)]
+    if changed:
+        print("将检查更新的组件：" + "、".join(changed))
+        print("组件原有安装器可能重载相应服务；常规更新保留原有 Hysteria 核心版本。")
+        if input("继续更新？ [y/N] ").strip().lower() not in ("y", "yes"):
+            return
+    start(None)
+    if not changed:
+        print("没有需要更新的组件，管理菜单已切换到目标提交。")
 
 
 def parse(argv):
@@ -410,6 +476,7 @@ def parse(argv):
     update = commands.add_parser("update")
     update.add_argument("--ref")
     update.add_argument("--apply-release", action="store_true", help=argparse.SUPPRESS)
+    update.add_argument("--review-plan", action="store_true", help=argparse.SUPPRESS)
     core = commands.add_parser("core")
     core.add_argument("version")
     wg = commands.add_parser("wg")
@@ -423,7 +490,14 @@ def main(argv=None):
         raise Failure("请使用 root 运行。")
     if SOURCE.parent != RELEASES or not re.fullmatch(r"[a-f0-9]{40}", REF):
         raise Failure("请使用 hy2jieshu.sh 下载并运行固定发布包。")
-    verify_release(SOURCE)
+    try:
+        verify_release(SOURCE)
+    except InvalidRelease as error:
+        if os.environ.get("HY2JIESHU_BOOTSTRAPPED_REF") == REF:
+            raise
+        print(f"{error} 正在从固定提交恢复发布缓存。", file=sys.stderr)
+        recover_release(sys.argv[1:] if argv is None else argv)
+        return
     args = parse(argv)
     if args.action == "setup":
         start(args.components, args)
@@ -442,12 +516,16 @@ def main(argv=None):
                 env={"HYSTERIA_VERSION": core_version(args.version), "HY2_SHOW_LINKS": "0"})
     elif args.action == "update":
         if args.apply_release:
-            start(None)
+            if args.review_plan:
+                review_update()
+            else:
+                start(None)
         else:
             if PENDING.exists():
                 raise Failure("已有待续办计划，请运行 hy2jieshu resume。")
             flags = ["--ref", args.ref] if args.ref else []
-            script("hy2jieshu.sh", *flags, "update", "--apply-release")
+            review = ["--review-plan"] if args.review_plan else []
+            script("hy2jieshu.sh", *flags, "update", "--apply-release", *review)
     else:
         menu = runpy.run_path(str(SOURCE / "hy2-menu.py"))
         menu["menu"](sys.modules[__name__])

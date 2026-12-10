@@ -1,0 +1,29 @@
+{
+  "files": [
+    "hy2-abuse.py",
+    "hy2-guard.py",
+    "hy2-menu-admin.sh",
+    "hy2-menu-data.py",
+    "hy2-menu-views.py",
+    "hy2-menu.py",
+    "hy2-socks-history.py",
+    "hy2-socks-whitelist.py",
+    "hy2-wg.py",
+    "hy2.sh",
+    "hy2jieshu.py",
+    "hy2jieshu.sh",
+    "jieshu-portstate.py",
+    "natjichang.sh",
+    "portbw-install.sh",
+    "portbw-tbf.service",
+    "portbw.py",
+    "shared-components.json",
+    "socks5-audit.py",
+    "socks5-install.sh",
+    "socks5-traffic.py",
+    "socks5.py",
+    "traffic.py",
+    "vpswg.sh",
+    "wg-reconcile.py"
+  ]
+}

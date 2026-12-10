@@ -15,7 +15,7 @@ jobs:
       - name: Bash source syntax
         run: |
           set -Eeuo pipefail
-          for file in hy2jieshu.sh hy2.sh vpswg.sh natjichang.sh hy2-uninstall.sh portbw-install.sh socks5-install.sh; do bash -n "$file"; done
+          for file in hy2jieshu.sh hy2.sh vpswg.sh natjichang.sh hy2-uninstall.sh portbw-install.sh socks5-install.sh hy2-menu-admin.sh; do bash -n "$file"; done
       - name: Frozen shared-component integrity
         run: python3 scripts/check_socks5_bundle.py
       - name: HY2 unit and generated Bash syntax tests
