@@ -120,6 +120,7 @@ def hy2_nodes(api):
         ip = "未启用" if ip_limit in ("-", "0") else "查询异常" if occupied == "异常" or not occupied.isdecimal() else (
             "空闲" if occupied == "0" else f"{occupied}/{ip_limit} · {sticky}s")
         expiry = int(meta.get("EXPIRE_EPOCH", "0") or "0") or None
+        ttl = VIEWS["countdown"](expiry - int(time.time())) if expiry is not None else "—"
         public = meta.get("PUBLIC_PORT", p)
         nodes.append(dict(kind="hy2", tag=tag, unit=unit, state=state, listening=listening, family=family,
                           landing=landing, public=int(public), expiry=expiry,
@@ -251,7 +252,7 @@ def overview(api):
              n["bw"], n["access"], n["wg"]) for n in selected], right=(0, 4, 5))
         if not selected:
             print("当前筛选无节点。")
-        print("F 筛选 · S 排序 · R 刷新 · D 异常或非监听 · 可直接输入端口")
+        print("F 筛选 · S 排序 · R 刷新 · D 异常或非监听 · V 原生命令明细 · 可直接输入端口")
         command = prompt("输入端口管理，0 返回", "0").upper()
         if command == "0":
             return
@@ -265,8 +266,16 @@ def overview(api):
             sort = command
         else:
             try:
+                if command == "V":
+                    if api.MAIN.is_file():
+                        api.run("hy2_audit.sh", check=False)
+                    if available(api, "socks5"):
+                        api.run("socks5", "audit", check=False)
+                    continue
                 if command != "R":
-                    manage_port(api, command)
+                    node = find(nodes, command)
+                    if node is not None:
+                        node_menu(api, node)
                 nodes = snapshot(api)
             except operation_errors(api) as error:
                 print(f"未完成：{error}")
@@ -622,7 +631,8 @@ def batch_nodes(api, pending=False):
     targets = prompt("输入待删除的本机端口（空格分隔），0 返回", "0")
     if targets == "0":
         return
-    selected = [find(nodes, item, disambiguate=False) for item in dict.fromkeys(targets.split())]
+    ports = dict.fromkeys(port(item) for item in targets.split())
+    selected = [find(nodes, str(p), disambiguate=False) for p in ports]
     if not confirm("永久删除这些节点及其所属规则 " + "、".join(f"{n['tag']}({n['port']})" for n in selected)):
         return
     completed = 0

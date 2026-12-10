@@ -40,16 +40,6 @@ def countdown(value):
     return f"{d}天{h}时" if d else f"{h}时{m}分" if h else f"{m}分{seconds}秒"
 
 
-def amount(value):
-    if value is None:
-        return "未知"
-    for exponent, unit in reversed(list(enumerate(("KiB", "MiB", "GiB", "TiB", "PiB", "EiB"), start=1))):
-        scale = 1024 ** exponent
-        if value >= scale:
-            return f"{value/scale:.2f} {unit}"
-    return f"{value:,} B"
-
-
 def output(api, *command):
     try:
         return api.run(*command, capture=True)
@@ -317,6 +307,8 @@ def limit_view(api, port=None, *, detailed=False, audit=False):
             raise ValueError
         if not items:
             print("暂无限速策略。" if port is None else f"端口 {port} 暂无限速策略。")
+            if detailed and not audit:
+                return False
         elif detailed or audit:
             render_limit_status(items)
         else:

@@ -90,6 +90,16 @@ class MenuTests(unittest.TestCase):
         self.simulate(lambda: self.assertIsNone(MENU["find"]([direct, mapped], "41036")), ["0"])
         self.simulate(lambda: self.assertIs(MENU["find"]([direct, mapped], "41036"), mapped), ["2"])
 
+    def test_overview_passes_the_displayed_instance_when_a_port_is_reused(self):
+        app = api("socks5")
+        original = node("socks5", 41037)
+        replacement = dict(original, instance="b" * 32)
+        snap = Mock(side_effect=[[original], [replacement]])
+        manage = Mock()
+        with patch.dict(MENU, {"snapshot": snap, "node_menu": manage}):
+            self.simulate(lambda: MENU["overview"](app), ["41037", "0"])
+        manage.assert_called_once_with(app, original)
+
     def test_reused_port_does_not_retarget_open_socks_node_menu(self):
         app = api("socks5", hy2=False)
         shown = node("socks5", 41037)
