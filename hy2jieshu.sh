@@ -37,7 +37,8 @@ import sys
 import tarfile
 
 stage, target = map(Path, sys.argv[1:])
-files = set("""hy2jieshu.sh hy2jieshu.py hy2-menu.py hy2-wg.py hy2.sh vpswg.sh natjichang.sh
+files = set("""hy2jieshu.sh hy2jieshu.py hy2-menu.py hy2-menu-views.py hy2-socks-history.py hy2-socks-whitelist.py
+hy2-wg.py hy2.sh vpswg.sh natjichang.sh
 traffic.py hy2-guard.py hy2-abuse.py shared-components.json wg-reconcile.py
 portbw.py portbw-install.sh portbw-tbf.service socks5.py socks5-install.sh socks5-traffic.py
 socks5-audit.py jieshu-portstate.py""".split())
