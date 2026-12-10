@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# Download a single immutable release for the local manager.
+set -Eeuo pipefail
+umask 077
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+[[ $EUID == 0 ]] || { echo '请使用 root 运行。' >&2; exit 1; }
+ref=
+if [[ ${1:-} == --ref ]]; then
+    ref="${2:-}"
+    [[ "$ref" =~ ^[0-9a-f]{40}$ ]] || { echo '需要完整 Git 提交 SHA。' >&2; exit 2; }
+    shift 2
+fi
+if ! command -v curl >/dev/null || ! command -v python3 >/dev/null || [[ ! -s /etc/ssl/certs/ca-certificates.crt ]]; then
+    apt-get update -o Acquire::Retries=3
+    DEBIAN_FRONTEND=noninteractive apt-get install -y ca-certificates curl python3
+fi
+if [[ -z "$ref" ]]; then
+    ref="$(curl --proto '=https' -fsSL --retry 3 --connect-timeout 10 --max-time 45 \
+        https://api.github.com/repos/liucong552-art/hy2jieshu/commits/main |
+        python3 -I -c 'import json,sys; print(json.load(sys.stdin)["sha"])')"
+    [[ "$ref" =~ ^[0-9a-f]{40}$ ]] || { echo '无法确认 main 的提交。' >&2; exit 1; }
+fi
+root=/usr/local/lib/hy2jieshu/releases
+install -d -m 0700 "$root"
+release="$root/$ref"
+if [[ ! -d "$release" ]]; then
+    stage="$(mktemp -d "$root/.download.XXXXXXXX")"
+    trap 'rm -rf -- "$stage"' EXIT
+    curl --proto '=https' -fsSL --retry 3 --connect-timeout 10 --max-time 120 \
+        "https://codeload.github.com/liucong552-art/hy2jieshu/tar.gz/$ref" -o "$stage/release.tgz"
+    python3 -I - "$stage" "$release" <<'PY'
+import hashlib
+import json
+import os
+from pathlib import Path
+import sys
+import tarfile
+
+stage, target = map(Path, sys.argv[1:])
+files = set("""hy2jieshu.sh hy2jieshu.py hy2-menu.py hy2-wg.py hy2.sh vpswg.sh natjichang.sh
+traffic.py hy2-guard.py hy2-abuse.py shared-components.json wg-reconcile.py
+portbw.py portbw-install.sh portbw-tbf.service socks5.py socks5-install.sh socks5-traffic.py
+socks5-audit.py jieshu-portstate.py""".split())
+prepared = stage / "prepared"
+prepared.mkdir(mode=0o700)
+with tarfile.open(stage / "release.tgz", "r:gz") as archive:
+    selected = {}
+    for member in archive:
+        directory, _, name = member.name.partition("/")
+        if directory != f"hy2jieshu-{target.name}" or name not in files:
+            continue
+        if not member.isfile() or member.size > 4 * 1024 * 1024 or name in selected:
+            sys.exit("下载的发布包包含无效文件。")
+        selected[name] = member
+    if selected.keys() != files:
+        sys.exit("此提交缺少组合安装器的配套文件。")
+    checksums = {}
+    for name, member in selected.items():
+        with archive.extractfile(member) as source:
+            data = source.read()
+        (prepared / name).write_bytes(data)
+        checksums[name] = hashlib.sha256(data).hexdigest()
+    (prepared / ".fingerprints.json").write_text(json.dumps(checksums), encoding="utf-8")
+    (prepared / "hy2jieshu.py").chmod(0o755)
+try:
+    os.rename(prepared, target)
+except FileExistsError:
+    if not (target / ".fingerprints.json").is_file():
+        raise
+PY
+fi
+python3 -I - "$release" <<'PY'
+import hashlib
+import json
+from pathlib import Path
+import sys
+
+release = Path(sys.argv[1])
+index = json.loads((release / ".fingerprints.json").read_text(encoding="utf-8"))
+if not index or any(not (release / name).is_file() or (release / name).is_symlink()
+                   or hashlib.sha256((release / name).read_bytes()).hexdigest() != expected
+                   for name, expected in index.items()):
+    sys.exit("缓存的源码指纹不一致，请核对发布目录。")
+PY
+exec python3 -I "$release/hy2jieshu.py" "$@"

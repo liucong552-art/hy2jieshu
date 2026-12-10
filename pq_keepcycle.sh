@@ -9,6 +9,8 @@ source /usr/local/lib/hy2/quota-lib.sh
 [[ "$(id -u)" -eq 0 ]] || hy2_die "需要 root"
 PORT="${1:-}"
 GIB="${2:-}"
+MODE="${3:-}"
+[[ -z "$MODE" || "$MODE" == --preserve-disabled ]] || hy2_die "未知参数：$MODE"
 [[ "$PORT" =~ ^[0-9]{1,5}$ ]] && (( PORT >= 1 && PORT <= 65535 )) \
   || hy2_die "用法: pq_keepcycle.sh <临时端口> <新配额GiB>"
 [[ -n "$GIB" ]] || hy2_die "用法: pq_keepcycle.sh <临时端口> <新配额GiB>"
@@ -16,8 +18,10 @@ BYTES="$(hy2_parse_gib_to_bytes "$GIB")" || hy2_die "新配额必须为正 GiB"
 [[ "$BYTES" =~ ^[0-9]+$ ]] && (( BYTES > 0 )) || hy2_die "非法配额"
 
 hy2_ensure_runtime_dirs
-hy2_acquire_lock_fd 7 "${HY2_LOCK_DIR}/temp.lock" 120 "temp 锁繁忙"
-export HY2_TEMP_LOCK_HELD=1
+if [[ "${HY2_TEMP_LOCK_HELD:-0}" != 1 ]]; then
+  hy2_acquire_lock_fd 7 "${HY2_LOCK_DIR}/temp.lock" 120 "temp 锁繁忙"
+  export HY2_TEMP_LOCK_HELD=1
+fi
 hy2_pq_lock
 
 TEMP_META="$(hy2_temp_meta_by_port "$PORT")"
@@ -50,7 +54,7 @@ case "$(hy2_pq_state "$PORT")" in
   *) hy2_die "现有 nft 配额异常，拒绝重设" ;;
 esac
 if (( INTERVAL == 0 && NEXT == 0 )); then
-  if (( DURATION > 2592000 )); then
+  if [[ "$MODE" != --preserve-disabled ]] && (( DURATION > 2592000 )); then
     INTERVAL=2592000
     NEXT=$(( START + ((NOW - START) / INTERVAL + 1) * INTERVAL ))
   fi
@@ -76,8 +80,8 @@ echo "原配额和节点数据备份：${BACKUP}"
   hy2_meta_upsert "$Q" REBUILD_PENDING 0
 ) || hy2_die "重设失败；保留备份和待重建标记，请检查 doctor/pq_audit.sh"
 echo "✅ 端口 ${PORT} 重设为 $(hy2_human_bytes "$BYTES")，已用流量清零"
-if (( INTERVAL > 0 )); then
+if (( INTERVAL > 0 && NEXT < EXPIRE )); then
   TZ=Asia/Shanghai date -d "@$NEXT" "+下次自动重置（北京时间）：%F %T"
 else
-  echo "此节点无周期，保持无周期"
+  echo "到期前无自动重置"
 fi
