@@ -14,6 +14,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 SOURCE = Path(__file__).resolve().parent
@@ -125,6 +126,11 @@ def install(action, port):
                 raise ValueError("检测到旧版或独立 WireGuard 配置，请在全新环境安装。")
             check_subnet(PLACEHOLDER)
             policy_rules(False)
+            for family in ("-4", "-6"):
+                occupied = run("ip", "-j", family, "route", "show", "table", TABLE,
+                               capture=True, check=False)
+                if occupied and json.loads(occupied):
+                    raise ValueError(f"{family} 策略路由表 {TABLE} 已被占用。")
             if run("ss", "-H", "-lun", f"sport = :{port}", capture=True):
                 raise ValueError(f"UDP {port} 已被占用。")
         if SHARED.exists() and hashlib.sha256(SHARED.read_bytes()).hexdigest() != COORDINATOR_SHA:
@@ -154,19 +160,31 @@ WantedBy=timers.target
 """, 0o644)
         if fresh:
             engine["ensure_dir"](WG_DIR)
-            engine["ensure_dir"](WG_STATE)
             private = run("wg", "genkey", capture=True)
             identity = run("wg", "pubkey", capture=True, data=private + "\n")
             base = (f"[Interface]\nAddress = {PLACEHOLDER}\nListenPort = {port}\n"
                     f"PrivateKey = {private}\nTable = off\n"
                     f"PostUp = {BIN / 'hy2-wg'} guard\nPostDown = {BIN / 'hy2-wg'} guard --down\n")
-            write(WG_STATE / "base.conf", base)
-            write(CONF, base)
-            write(META, f"WG_ADDR={PLACEHOLDER}\nWG_PORT={port}\nMARK={MARK}\n"
-                  f"TABLE_ID={TABLE}\nRULE_PRIORITY={RULE}\nOIF_RULE_PRIORITY={OIF_RULE}\n"
-                  f"FAILCLOSE_METRIC={FAIL_METRIC}\nWG_ROUTE_METRIC={ROUTE_METRIC}\n")
-            engine["write_json"](RECORD, dict(version=1, role="vps", identity=identity,
-                                             address=str(PLACEHOLDER), peers={}, retired=[], maintenance=False))
+            with tempfile.TemporaryDirectory(prefix=".hy2-wg.", dir=WG_DIR) as staged:
+                setup = Path(staged)
+                write(setup / "base.conf", base)
+                engine["write_json"](setup / "state.json", dict(
+                    version=1, role="vps", identity=identity, address=str(PLACEHOLDER),
+                    peers={}, retired=[], maintenance=False))
+                os.rename(setup, WG_STATE)
+                engine["sync_dir"](WG_DIR)
+        if not CONF.is_file() or not META.is_file():
+            state = engine["Interface"](IFACE).state()
+            base = engine["read_secure"](WG_STATE / "base.conf")
+            if state["role"] != "vps" or state["peers"] or engine["fields"](base).get("address") != state["address"]:
+                raise ValueError("已有 WG 登记缺少基础配置或路由元数据。")
+            if not CONF.is_file():
+                write(CONF, base)
+            if not META.is_file():
+                listen = int(engine["fields"](base)["listenport"])
+                write(META, f"WG_ADDR={state['address']}\nWG_PORT={listen}\nMARK={MARK}\n"
+                      f"TABLE_ID={TABLE}\nRULE_PRIORITY={RULE}\nOIF_RULE_PRIORITY={OIF_RULE}\n"
+                      f"FAILCLOSE_METRIC={FAIL_METRIC}\nWG_ROUTE_METRIC={ROUTE_METRIC}\n")
         systemctl("daemon-reload")
         guard()
         systemctl("enable", "--now", f"wg-quick@{IFACE}.service",

@@ -115,6 +115,29 @@ class DailyTest(unittest.TestCase):
                                            "key": "new-key"}}, dt.date(2026, 11, 4))
         self.assertEqual(state["users"], {})
 
+    def test_clock_rollback_keeps_newly_booked_day_and_baseline(self):
+        with tempfile.TemporaryDirectory() as path:
+            root = Path(path)
+            self.setup_state(root)
+            now = dt.datetime(2026, 11, 4, 0, 2, tzinfo=tr.TZ)
+            tag = "hy2-temp-test"
+            backend = FakeNft()
+            state = tr.collect(root, backend, now)
+            name = f"t_{state['users'][tag]['key']}_u"
+            backend.value = [{"counter": {"name": name, "bytes": 160}}]
+            first = tr.collect(root, backend, now)
+            self.assertEqual(first["users"][tag]["days"]["2026-11-04"]["upload"], 160)
+            backend.value[0]["counter"]["bytes"] = 200
+            prior = now - dt.timedelta(minutes=5)
+            second = tr.collect(root, backend, prior)
+            self.assertEqual(second["users"][tag]["days"], {
+                "2026-11-04": {"upload": 200, "download": 0}})
+            self.assertEqual(tr.collect(root, backend, prior)["users"][tag]["last"]["u"]["bytes"], 200)
+            backend.value[0]["counter"]["bytes"] = 220
+            latest = tr.collect(root, backend, now + dt.timedelta(days=30))
+            self.assertEqual(latest["users"][tag]["days"], {
+                "2026-12-04": {"upload": 20, "download": 0}})
+
     def test_nat_display_name_keeps_existing_traffic_and_selectors(self):
         with tempfile.TemporaryDirectory() as path:
             root = Path(path)

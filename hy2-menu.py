@@ -84,7 +84,10 @@ def snapshot(api):
             wg_health = "查询失败"
         else:
             wg = json.loads(result.stdout)
-            wg_health = "健康" if wg["live"] and any(p["fresh"] for p in wg["peers"]) else "未握手"
+            if wg["maintenance"]:
+                wg_health = "维护中"
+            else:
+                wg_health = "健康" if wg["live"] and any(p["fresh"] for p in wg["peers"]) else "未握手"
     nodes = []
     for line in api.run("hy2_audit.sh", "--tsv", capture=True).splitlines():
         (unit, state, port_text, listening, family, landing, quota, total, used, left, percent,
@@ -92,7 +95,7 @@ def snapshot(api):
         if not port_text.isdecimal() or not 1 <= int(port_text) <= 65535:
             continue
         p = int(port_text)
-        tag = unit.removesuffix(".service")
+        tag = unit[:-len(".service")]
         metadata = TEMP / f"{tag}.env" if tag != "hy2" else ROOT / "main/main.env"
         meta = fields(metadata) if metadata.is_file() else {}
         restrictions = []
@@ -330,7 +333,8 @@ def port_limit(api, node):
         ("自动降档（Mbps）", lambda: node_policy(api, node, "auto", "set", p, *rates())),
         ("解除节点限速", lambda: node_policy(api, node, remove=True)),
         ("最近 24 小时历史", lambda: api.run("journalctl", "--no-pager", "--since=-24h",
-                                    "-t", "hy2-portbw", "--grep", f"port={p} ")),
+                                    "-u", "portbw-tbf.service", "-t", "hy2-portbw",
+                                    "--grep", f"^({p} |port={p} )", check=False)),
     ])
 
 
@@ -372,6 +376,9 @@ def node_menu(api, node):
          if confirm(f"清零端口 {p} 的本期累计用量") else None),
     ]
     if tag != "hy2":
+        actions.append(("调整本期剩余配额", lambda: api.run("pq_keepcycle.sh", p,
+                        prompt("本期剩余 GiB"), "--remaining")
+                        if confirm(f"调整端口 {p} 的本期余额") else None))
         actions.append(("续期", partial(renew, api, node)))
         actions.append(("永久删除节点", lambda: api.run("hy2_cleanup_one.sh", tag, env={"FORCE": "1"})
                         if confirm(f"永久删除端口 {p}") else None))

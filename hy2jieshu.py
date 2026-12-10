@@ -180,7 +180,8 @@ def host(value):
 def core_version(requested):
     if requested in ("", "latest"):
         with urllib.request.urlopen("https://api.github.com/repos/apernet/hysteria/releases/latest", timeout=15) as response:
-            requested = json.load(response)["tag_name"].removeprefix("app/")
+            tag = json.load(response)["tag_name"]
+            requested = tag[len("app/"):] if tag.startswith("app/") else tag
     if not VERSION.fullmatch(requested):
         raise Failure("Hysteria 版本需采用 vX.Y.Z 格式。")
     return requested
@@ -357,12 +358,15 @@ def status():
     versions = read(VERSIONS)
     states = {"hy2": "hy2.service", "wg": "wg-quick@wg-nat.service",
               "traffic": "hy2-traffic.timer", "portbw": "portbw-tbf.service",
-              "socks5": "socks5-watch.timer", "guard": "hy2-guard.timer"}
+              "socks5": "socks5-watch.timer"}
     print(f"hy2jieshu {REF}")
     for name, (label, _, _) in COMPONENTS.items():
         record = versions.get(name)
         if record:
             health = "已安装" if name not in states else "运行中" if is_active(states[name]) else "未运行"
+            if name == "guard":
+                result = run("hy2-guard", "audit", capture=True, check=False)
+                health = "防护生效" if result.returncode == 0 else "防护异常"
             if record["installed"] != signatures(name):
                 health = "已安装文件有变更"
             print(f"  {label}  {health}  {record['sha'][:12]}  SHA256 {record['fingerprint']}")

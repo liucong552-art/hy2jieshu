@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Static integrity only: never import or execute copied SOCKS5 modules."""
+"""Verify the frozen jieshu release blobs and component installer pins."""
 import hashlib
 import json
 from pathlib import Path
@@ -9,12 +9,13 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def main():
-    data = json.loads((ROOT / 'tests/SOCKS5_UPSTREAM_MANIFEST.json').read_text(encoding='utf-8'))
+    data = json.loads((ROOT / 'shared-components.json').read_text(encoding='utf-8'))
     assert data['repository'] == 'https://github.com/liucong552-art/jieshu'
     assert re.fullmatch(r'[0-9a-f]{40}', data['commit'])
     files = {entry['path']: entry for entry in data['files']}
     assert set(files) == {'socks5.py', 'socks5-install.sh', 'socks5-traffic.py',
-                          'socks5-audit.py', 'tests/test_socks5_access_audit.py'}
+                          'socks5-audit.py', 'jieshu-portstate.py', 'tests/test_socks5_access_audit.py',
+                          'portbw.py', 'portbw-install.sh', 'portbw-tbf.service', 'wg-reconcile.py'}
     for name, entry in files.items():
         body = (ROOT / name).read_bytes()
         assert hashlib.sha256(body).hexdigest() == entry['sha256'], name
@@ -30,11 +31,13 @@ def main():
     assert '3proxy python3 nft ip ss timeout systemctl flock' in installer
     assert 'FC12214499FCC7BA1CFF6CDC0312384E3A73940B' in installer
     assert 'https://3proxy.org/repo/deb' in installer
-    for name in ('hy2.sh', 'nat.sh', 'natjichang.sh', 'vpswg.sh'):
+    assert files['jieshu-portstate.py']['sha256'] in installer
+    tbf = (ROOT / 'portbw-install.sh').read_text(encoding='utf-8')
+    for key, name in [('program_hash', 'portbw.py'), ('unit_hash', 'portbw-tbf.service')]:
+        assert f'{key}={files[name]["sha256"]}' in tbf
+    for name in ('hy2.sh', 'natjichang.sh', 'vpswg.sh'):
         assert not re.search(r'(?m)^\s*(?:bash|python3|exec).*socks5', (ROOT / name).read_text(encoding='utf-8')), name
-    assert data['functional_tests_not_run'] == ['tests/test_socks5_access_audit.py']
-    print(f'SOCKS5_STATIC_INTEGRITY=PASS files={len(files)} upstream={data["commit"]}')
-    print('SOCKS5_FUNCTIONAL_TESTS=NOT_RUN; identical upstream acceptance reused')
+    print(f'SHARED_COMPONENT_INTEGRITY=PASS files={len(files)} upstream={data["commit"]}')
 
 
 if __name__ == '__main__':

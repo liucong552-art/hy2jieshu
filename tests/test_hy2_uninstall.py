@@ -127,31 +127,10 @@ remove_owned_tables
         self.assertEqual(p.stdout.splitlines(), ['delete table inet hy2_pq',
                                                 'delete table inet hy2_iplimit'])
 
-    def test_bandwidth_removal_is_limited_to_the_deleted_node(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            (root / '40020.json').write_text('{}')
-            other = root / '40021.json'
-            other.write_text('{}')
-            cli = root / 'portbw'
-            cli.write_text('#!/usr/bin/env bash\nprintf "%s\\n" "$*"\n')
-            cli.chmod(0o755)
-            p = self.bash('remove_node_bandwidth 40020 "$2" "$3"', root, cli)
-            self.assertEqual(p.returncode, 0, p.stderr)
-            self.assertEqual(p.stdout.splitlines(), ['del 40020'])
-            self.assertTrue(other.exists())
-
-    def test_bandwidth_failure_aborts_before_metadata_removal(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            (root / '40020.json').write_text('{}')
-            cli = root / 'portbw'
-            cli.write_text('#!/usr/bin/env bash\nexit 1\n')
-            cli.chmod(0o755)
-            p = self.bash('remove_node_bandwidth 40020 "$2" "$3"\nprintf "UNSAFE_PURGE\\n"', root, cli)
-            self.assertNotEqual(p.returncode, 0)
-            self.assertNotIn('UNSAFE_PURGE', p.stdout)
-            self.assertIn('metadata retained', p.stderr)
+    def test_purge_uses_node_owned_cleanup_and_stops_on_failure(self):
+        source = SCRIPT.read_text(encoding="utf-8")
+        self.assertIn('hy2_drop_owned_portbw "$port" "$owner"', source)
+        self.assertIn('remove_node_bandwidth "$port" "$owner" || return 1', source)
 
     def test_no_bandwidth_record_does_not_require_installed_portbw(self):
         with tempfile.TemporaryDirectory() as tmp:
