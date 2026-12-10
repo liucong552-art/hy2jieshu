@@ -1,4 +1,4 @@
-"""SOCKS5 history preview adapted from jieshu bccc7a5d1f624aa93ec957ef7b63476d7be7e119."""
+"""On-demand preview for instance-scoped SOCKS5 source whitelists."""
 import ipaddress
 import json
 from pathlib import Path
@@ -67,7 +67,7 @@ def invocation_ids(api, units):
     return result_ids
 
 
-def scan(api, days, selected=None):
+def scan(api, days):
     package = runpy.run_path("/usr/local/lib/socks5-manager/audit.py")
     state = runpy.run_path("/usr/local/lib/jieshu-portstate.py")
     tables = {item["table"]["name"] for item in state["ruleset"]() if "table" in item}
@@ -82,8 +82,6 @@ def scan(api, days, selected=None):
                 or item.get("phase") != "active" or item.get("expires", 0) <= end):
             continue
         port = int(item["port"])
-        if selected and (port, token) != selected:
-            continue
         exists = (f"s5wl_{port}" in tables or (WHITE / f"{port}.nft").exists() or
                   (Path("/etc/systemd/system/sysinit.target.wants") /
                    f"jsh-whitelist@{port}.service").is_symlink())
@@ -145,9 +143,9 @@ def apply_row(api, row):
         raise api.Failure("白名单开机恢复状态未验证")
 
 
-
-def menu(api, days, confirm, views, selected=None):
-    _, _, rows = scan(api, days, selected)
+def menu(api, day_prompt, confirm, views):
+    days = int(day_prompt(api, "查询最近多少天", 1, 90, default="90"))
+    _, _, rows = scan(api, days)
     when = views["timestamp"]
     print(f"请求窗口 {days} 天 · 只采用可确认归属的留存记录。")
     print("显示的首末时间是观察到的访问记录，journald 轮替或限流可能留下未覆盖的时段。")
@@ -170,23 +168,21 @@ def menu(api, days, confirm, views, selected=None):
     if not eligible:
         print("没有可创建的白名单。")
         return
-    while True:
-        choice = input("输入 A 应用全部，或输入指定本机端口，0 返回: ").strip().lower()
-        if choice in ("", "0"):
-            return
-        selected = list(eligible.values()) if choice == "a" else [eligible[choice]] if choice in eligible else []
-        if not selected:
-            print("选择的端口不在本次预览名单内。")
-            continue
-        if confirm("为 " + "、".join(str(row["port"]) for row in selected) +
-                   " 创建白名单？未出现在预览中的非回环来源会被拦截。"):
-            break
+    choice = input("输入全部应用用 A，或输入指定本机端口，0 返回: ").strip().lower()
+    if choice in ("", "0"):
+        return
+    selected = list(eligible.values()) if choice == "a" else [eligible[choice]] if choice in eligible else []
+    if not selected:
+        raise api.Failure("选择的端口不在本次预览名单内")
+    if not confirm("为 " + "、".join(str(row["port"]) for row in selected) +
+                      " 创建白名单？未出现在预览中的非回环来源会被拦截。"):
+        return
     passed, failed = [], []
     for row in selected:
         try:
             apply_row(api, row)
             passed.append(row["port"])
-        except (api.Failure, ValueError, OSError, KeyError, subprocess.SubprocessError) as error:
+        except (api.Failure, OSError, subprocess.SubprocessError) as error:
             failed.append(row["port"])
             print(f"{row['port']} 未应用或需复查：{error}")
     print(f"成功 {len(passed)}，未应用或待复查 {len(failed)}，其余跳过 {len(rows)-len(selected)}")

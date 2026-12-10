@@ -52,7 +52,8 @@ COMPONENTS = {
 GROUP = {"hy2", "wg", "traffic", "guard", "abuse"}
 VERSION = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+(?:[-.][A-Za-z0-9.-]+)?\Z")
 RELEASE_MANIFEST = "release-files.json"
-MENU_FILES = {"hy2-menu.py", "hy2-menu-views.py", "hy2-socks-history.py", "hy2-socks-whitelist.py"}
+MENU_FILES = {"hy2-menu.py", "hy2-menu-data.py", "hy2-menu-views.py", "hy2-menu-admin.sh",
+              "hy2-socks-history.py", "hy2-socks-whitelist.py"}
 
 
 class Failure(Exception):
@@ -390,12 +391,13 @@ def start(requested, args=None):
         continue_plan(plan)
 
 
-def status():
+def status(render=None):
     versions = read(VERSIONS)
     states = {"hy2": "hy2.service", "wg": "wg-quick@wg-nat.service",
               "traffic": "hy2-traffic.timer", "portbw": "portbw-tbf.service",
               "socks5": "socks5-watch.timer"}
-    print(f"hy2jieshu {REF}")
+    print(f"\nhy2jieshu 提交 {REF}" if render else f"hy2jieshu {REF}")
+    rows = []
     for name, (label, _, _) in COMPONENTS.items():
         record = versions.get(name)
         if record:
@@ -405,11 +407,25 @@ def status():
                 health = "防护生效" if result.returncode == 0 else "防护异常"
             if record["installed"] != signatures(name):
                 health = "已安装文件有变更"
-            print(f"  {label}  {health}  {record['sha'][:12]}  SHA256 {record['fingerprint']}")
+            if render:
+                rows.append((label, "未运行或待配置" if health == "未运行" else health, record["sha"][:12]))
+            else:
+                print(f"  {label}  {health}  {record['sha'][:12]}  SHA256 {record['fingerprint']}")
         elif installed(name):
-            print(f"  {label}  独立安装或待续办")
+            if render:
+                health = "未运行或待配置" if name in states and not is_active(states[name]) else "已安装"
+                rows.append((label, health, "独立安装"))
+            else:
+                print(f"  {label}  独立安装或待续办")
+    if render:
+        if rows:
+            render(("组件", "状态", "安装版本"), rows)
+        else:
+            print("尚未安装组件。")
     plan = read(PENDING)
-    if plan:
+    if plan and render:
+        print(f"  有待续办计划  {plan['ref'][:12]}  可继续安装")
+    elif plan:
         print(f"  待续办 {plan['ref']}   " + "、".join(plan["remaining"]))
 
 
@@ -425,6 +441,22 @@ def resume():
     if not re.fullmatch(r"[a-f0-9]{40}", plan["ref"]):
         raise Failure("待办计划的固定版本无效。")
     script("hy2jieshu.sh", "--ref", plan["ref"], "resume")
+
+
+def review_update():
+    if PENDING.exists():
+        raise Failure("请先完成或取消待办计划。")
+    versions = read(VERSIONS)
+    changed = [label for name, (label, _, _) in COMPONENTS.items()
+               if name in versions and versions[name]["fingerprint"] != fingerprint(name)]
+    if changed:
+        print("将检查更新的组件：" + "、".join(changed))
+        print("组件原有安装器可能重载相应服务；常规更新保留原有 Hysteria 核心版本。")
+        if input("继续更新？ [y/N] ").strip().lower() not in ("y", "yes"):
+            return
+    start(None)
+    if not changed:
+        print("没有需要更新的组件，管理菜单已切换到目标提交。")
 
 
 def parse(argv):
@@ -444,6 +476,7 @@ def parse(argv):
     update = commands.add_parser("update")
     update.add_argument("--ref")
     update.add_argument("--apply-release", action="store_true", help=argparse.SUPPRESS)
+    update.add_argument("--review-plan", action="store_true", help=argparse.SUPPRESS)
     core = commands.add_parser("core")
     core.add_argument("version")
     wg = commands.add_parser("wg")
@@ -483,12 +516,16 @@ def main(argv=None):
                 env={"HYSTERIA_VERSION": core_version(args.version), "HY2_SHOW_LINKS": "0"})
     elif args.action == "update":
         if args.apply_release:
-            start(None)
+            if args.review_plan:
+                review_update()
+            else:
+                start(None)
         else:
             if PENDING.exists():
                 raise Failure("已有待续办计划，请运行 hy2jieshu resume。")
             flags = ["--ref", args.ref] if args.ref else []
-            script("hy2jieshu.sh", *flags, "update", "--apply-release")
+            review = ["--review-plan"] if args.review_plan else []
+            script("hy2jieshu.sh", *flags, "update", "--apply-release", *review)
     else:
         menu = runpy.run_path(str(SOURCE / "hy2-menu.py"))
         menu["menu"](sys.modules[__name__])

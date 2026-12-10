@@ -26,7 +26,7 @@ class ReleaseCacheTests(unittest.TestCase):
         self.root = Path(scratch.name)
         self.release = self.root / REF
         self.archive = self.root / "fixture.tgz"
-        self.files = BOOTSTRAP["LEGACY_FILES"] | BOOTSTRAP["MENU_FILES"] | {"future-menu-plugin.py"}
+        self.files = set(json.loads((ROOT / "release-files.json").read_bytes())["files"]) | {"future-menu-plugin.py"}
         self.download = Mock(side_effect=lambda command, **_: shutil.copyfile(self.archive, command[-1]))
         override = patch.dict(BOOTSTRAP, {"subprocess": SimpleNamespace(run=self.download)})
         override.start()

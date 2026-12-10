@@ -1,9 +1,10 @@
-"""Chinese terminal menu for the HY2 VPS and its installed components."""
+"""Chinese menu from jieshu bccc7a5d1f624aa93ec957ef7b63476d7be7e119 with HY2 commands."""
 import argparse
 import base64
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
+from decimal import Decimal, localcontext
 import fcntl
-from functools import partial
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -13,417 +14,267 @@ import secrets
 import subprocess
 import time
 
-ROOT = Path("/var/lib/hy2")
-TEMP = ROOT / "temp"
-FIREWALL = ROOT / "manual-guard/state.json"
-TEMPLATES = Path("/var/lib/hy2jieshu/templates.json")
-PORTBW = Path("/var/lib/portbw-tbf/policies.json")
-MAIN_LINK = Path("/root/hy2_main_url.txt")
-ACTIVE_SUBSCRIPTION = Path("/root/hy2_active_subscription_base64.txt")
+
 SOURCE = Path(__file__).resolve().parent
 VIEWS = runpy.run_path(str(SOURCE / "hy2-menu-views.py"))
-table = VIEWS["render_table"]
-SOCKS_CORE = Path("/usr/local/lib/socks5-manager/socks5.py")
-SOCKS_POLICY = "/usr/local/lib/jieshu-portstate.py"
-SOCKS_WHITELIST = SOURCE / "hy2-socks-whitelist.py"
-QUOTA_STATUS = {"active": "正常", "exhausted": "用尽", "stale": "防护异常", "none": "未启用"}
-SERVICE_STATUS = {"active": "运行", "inactive": "停止", "failed": "故障",
-                  "activating": "启动中", "deactivating": "停止中"}
+DATA = VIEWS["DATA"]
+fields = DATA["fields"]
+ROOT = DATA["HY2"]
+MAIN_LINK = Path("/root/hy2_main_url.txt")
+ACTIVE_SUBSCRIPTION = Path("/root/hy2_active_subscription_base64.txt")
+FIREWALL_SCRIPT = "hy2-menu-admin.sh"
 
 
-def prompt(label, default=""):
-    value = input(f"{label}" + (f" [{default}]" if default != "" else "") + "：").strip()
-    return value or str(default)
+def confirm(description):
+    return input(f"{description} [y/N] ").strip().lower() in ("y", "yes")
 
 
-def number(text, minimum, maximum):
-    if not re.fullmatch(r"[0-9]{1,10}", text) or not minimum <= int(text) <= maximum:
-        raise ValueError(f"请输入 {minimum}～{maximum} 之间的整数。")
-    return int(text)
-
-
-def port(text):
-    return number(text, 1, 65535)
-
-
-def confirm(text):
-    return prompt(f"{text}，输入 yes 确认") == "yes"
-
-
-def choose(title, entries, *, by_port=None):
+def choose(title, rows, *, port_entry=False):
     print(f"\n—— {title} ——")
-    for index, (label, _) in enumerate(entries, 1):
-        print(f"  {index}. {label}")
+    for number, (label, _) in enumerate(rows, 1):
+        print(f"  {number}. {label}")
     print("  0. 返回")
+    return choose_number([value for _, value in rows], port_entry=port_entry)
+
+
+def choose_number(values, *, port_entry=False, prompt="请选择: "):
     while True:
-        value = prompt("请选择编号或直接输入端口（P 端口可消除歧义）" if by_port else "请选择", "0")
-        if value == "0":
+        value = input(prompt).strip()
+        if value in ("", "0"):
             return None
-        if re.fullmatch(r"[1-9][0-9]{0,4}", value) and int(value) <= len(entries):
-            return entries[int(value) - 1][1]
-        if by_port:
-            match = re.fullmatch(r"(?:[Pp]\s+)?([0-9]{1,5})", value)
-            if match and 1 <= int(match[1]) <= 65535:
-                return partial(by_port, match[1])
+        if value.isascii() and value.isdecimal() and 1 <= int(value) <= len(values):
+            return values[int(value) - 1]
+        if port_entry and re.fullmatch(r"[1-9][0-9]{0,4}", value) and int(value) <= 65535:
+            return ("port", value)
         print("请选择列表里的编号。")
 
 
-def operation_errors(api):
-    return (api.Failure, ValueError, OSError, KeyError, subprocess.SubprocessError)
-
-
-def run_choice(api, title, entries):
-    while (action := choose(title, entries)) is not None:
+def submenu(api, title, rows, handle):
+    while (action := choose(title, rows)) is not None:
         try:
-            action()
-        except operation_errors(api) as error:
+            if handle(action) is False:
+                return
+        except (api.Failure, ValueError, OSError, subprocess.SubprocessError) as error:
             print(f"未完成：{error}")
 
 
-def fields(file):
-    return dict(line.split("=", 1) for line in file.read_text(encoding="utf-8").splitlines() if "=" in line)
+def field(prompt, default=""):
+    return input(f"{prompt}{' [' + default + ']' if default else ''}: ").strip() or default
 
 
-def available(api, component):
-    return api.installed(component)
+def integer(api, label, minimum=0, maximum=2**31 - 1, default="", optional=False):
+    text = field(label, default)
+    if not text and optional:
+        return ""
+    if not re.fullmatch(r"[0-9]{1,12}", text) or not minimum <= int(text) <= maximum:
+        raise api.Failure(f"{label}需要 {minimum}～{maximum} 之间的整数。")
+    return str(int(text))
 
 
-def hy2_nodes(api):
-    guards = api.read(FIREWALL)
-    wg_health = "—"
-    if available(api, "wg"):
-        result = api.run("jieshu-wg", "status", "wg-nat", "--json", capture=True, check=False)
-        if result.returncode:
-            wg_health = "查询失败"
-        else:
-            wg = json.loads(result.stdout)
-            if wg["maintenance"]:
-                wg_health = "维护中"
-            else:
-                wg_health = "健康" if wg["live"] and any(p["fresh"] for p in wg["peers"]) else "未握手"
-    nodes = []
-    for line in api.run("hy2_audit.sh", "--tsv", capture=True).splitlines():
-        (unit, state, port_text, listening, family, landing, quota, total, used, left, percent,
-         ttl, expires, ip_limit, occupied, sticky) = line.split("\t")
-        if not port_text.isdecimal() or not 1 <= int(port_text) <= 65535:
-            continue
-        p = int(port_text)
-        tag = unit[:-len(".service")]
-        metadata = TEMP / f"{tag}.env" if tag != "hy2" else ROOT / "main/main.env"
-        meta = fields(metadata) if metadata.is_file() else {}
-        restrictions = []
-        if p in guards.get("paused", []):
-            restrictions.append("暂停")
-        for key, name in (("bans", "黑名单"), ("allowed", "白名单")):
-            if guards.get(key, {}).get(port_text):
-                restrictions.append(name)
-        ip = "未启用" if ip_limit in ("-", "0") else "查询异常" if occupied == "异常" or not occupied.isdecimal() else (
-            "空闲" if occupied == "0" else f"{occupied}/{ip_limit} · {sticky}s")
-        expiry = int(meta.get("EXPIRE_EPOCH", "0") or "0") or None
-        ttl = VIEWS["countdown"](expiry - int(time.time())) if expiry is not None else "—"
-        public = meta.get("PUBLIC_PORT", p)
-        nodes.append(dict(kind="hy2", tag=tag, unit=unit, state=state, listening=listening, family=family,
-                          landing=landing, public=int(public), expiry=expiry,
-                          port=p, quota=QUOTA_STATUS.get(quota, quota), total=total, used=used, left=left,
-                          percent=percent, ttl=ttl, expires=expires, ip=ip, meta=meta, path=metadata,
-                          access="、".join(restrictions) or "—", wg=wg_health if landing == "nat" else "—"))
-    return nodes
+def decimal(api, label, optional=False):
+    value = field(label)
+    if value or not optional:
+        if not re.fullmatch(r"[0-9]{1,10}(?:\.[0-9]{1,6})?", value):
+            raise api.Failure(f"{label}需要非负数字。")
+    return value
 
 
-def socks_nodes(api):
-    core = runpy.run_path(str(SOCKS_CORE))
-    try:
-        accounts = core["nodes"]()
-    except core["Fail"] as error:
-        raise api.Failure(str(error)) from error
-    if not accounts:
-        return []
-    try:
-        counters = core["snapshot_pair"]()
-    except core["Fail"]:
-        counters = None
-    listeners = VIEWS["output"](api, "ss", "-Hltn")
-    tcp = {line.split()[3].rsplit(":", 1)[-1] for line in (listeners or "").splitlines() if len(line.split()) >= 4}
-    rules = VIEWS["output"](api, "nft", "-j", "list", "tables")
-    tables = {(row["table"].get("family"), row["table"].get("name"))
-              for row in json.loads(rules)["nftables"] if "table" in row} if rules is not None else set()
-    nodes = []
-    now = int(time.time())
-    for account in accounts:
-        try:
-            state = core["nstate"](account, snaps=counters)
-        except core["Fail"] as error:
-            raise api.Failure(str(error)) from error
-        total, used, left, percent = core["quota_values"](account, state)
-        p = account["port"]
-        rules_for_node = []
-        for table_name, path, active, saved in (
-            (f"s5wl_{p}", Path(f"/etc/jsh-whitelist/{p}.nft"), "白名单", "白名单未加载"),
-            (f"pause_vless_{p}", Path(f"/var/lib/jieshu/node-pauses/{p}"), "已封禁", "封禁未加载"),
-        ):
-            if ("inet", table_name) in tables:
-                rules_for_node.append(active)
-            elif path.is_file():
-                rules_for_node.append(saved if rules is not None else "无法确认")
-        listening = "未知" if listeners is None else "yes" if state["unit_active"] and str(p) in tcp else "no"
-        phase = account["phase"]
-        expiry = account["expires"]
-        label = ("清理中" if phase == "deleting" else "待恢复" if phase != "active" else
-                 "已到期" if expiry <= now else "无法确认" if listeners is None else
-                 "运行中" if listening == "yes" else "服务或监听异常")
-        quota = ("防护异常" if not state["protection_ready"] else "未启用" if total is None else
-                 "无法确认" if left is None else "用尽" if left == 0 else "正常")
-        occupied = state["ip_active"]
-        ip = ("未启用" if not account["ip_limit"] else "查询异常" if occupied is None else
-              f"{occupied}/{account['ip_limit']} · {account['sticky']}s")
-        size = core["human_bytes"]
-        nodes.append(dict(kind="socks5", tag=account["id"], port=p, public=account["public_port"],
-                          unit=core["service"](account), instance=account["instance"], state=label,
-                          phase=phase, listening=listening, family="", landing="local", expiry=expiry,
-                          expires=VIEWS["timestamp"](expiry), ttl=VIEWS["countdown"](expiry - now),
-                          total=size(total) if total is not None else "不限", used=size(used) if total else "—",
-                          left=size(left) if total else "—", percent=percent or "-", quota=quota, ip=ip,
-                          left_bytes=left if left is not None else float("inf"),
-                          access="、".join(rules_for_node) or ("无法确认" if rules is None else "—"), wg="—",
-                          reset=(account.get("quota") or {}).get("reset_at"), meta=state))
-    return nodes
-
-
-def snapshot(api):
-    nodes = hy2_nodes(api) if api.MAIN.is_file() else []
-    if available(api, "socks5"):
-        nodes.extend(socks_nodes(api))
-    policies = api.read(PORTBW).get("ports", {}) if available(api, "portbw") else {}
-    for node in nodes:
-        policy = policies.get(str(node["port"]))
-        node["bw"] = ("自动" if policy.get("auto") else "静态") if policy else "—"
-    return nodes
-
-
-def status_label(node):
-    if node["kind"] == "socks5":
-        return node["state"]
-    if node["expiry"] and node["expiry"] <= time.time():
-        return "已到期"
-    if node["listening"] == "yes":
-        return "运行中"
-    return "服务或监听异常" if node["state"] == "active" else SERVICE_STATUS.get(node["state"], node["state"])
-
-
-def node_label(node):
-    if node["kind"] == "socks5":
-        return "SOCKS5 · TCP"
-    role = "主节点" if node["tag"] == "hy2" else "WG-NAT" if node["landing"] == "nat" else "直连"
-    return f"HY2 · {role} / IPv{node['family']}"
-
-
-def listed_bytes(value):
-    match = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)\s*(B|[KMGTPE]i?B)", value)
-    return float(match[1]) * 1024 ** "BKMGTPE".index(match[2][0]) if match else float("inf")
-
-
-def overview(api):
-    view, sort = "A", "P"
-    nodes = snapshot(api)
-    filters = {
-        "A": ("全部", lambda n: True),
-        "L": ("HY2 直连", lambda n: n["kind"] == "hy2" and n["landing"] == "local"),
-        "W": ("HY2 WG-NAT", lambda n: n["landing"] == "nat"),
-        "X": ("SOCKS5", lambda n: n["kind"] == "socks5"),
-        "T": ("七天内到期", lambda n: n["expiry"] is not None and 0 < n["expiry"] - time.time() <= 604800),
-        "Q": ("配额耗尽", lambda n: n["quota"] == "用尽"),
-        "D": ("异常或非监听", lambda n: n["listening"] != "yes" or n["quota"] == "防护异常"
-              or (n["landing"] == "nat" and n["wg"] != "健康")),
-    }
-    sorts = {
-        "P": ("端口", lambda n: n["port"]),
-        "E": ("到期时间", lambda n: n["expiry"] or float("inf")),
-        "B": ("剩余流量", lambda n: n.get("left_bytes", listed_bytes(n["left"]))),
-        "U": ("用量比例", lambda n: -float(n["percent"].rstrip("%")) if n["percent"] not in ("-", "—") else 1),
-    }
+def select_modules(api, current, extra):
+    selected = set(current)
     while True:
-        selected = sorted(filter(filters[view][1], nodes), key=lambda n: (sorts[sort][1](n), n["port"]))
-        print(f"\n节点总览 · 筛选 {filters[view][0]} · 排序 {sorts[sort][0]}")
-        table(("本机\n公网端口", "节点", "状态", "剩余\n到期北京时间", "总额\n已用\n剩余", "比例", "配额", "IP 占位",
-               "限速", "访问限制", "WG"), [
-            (f"{n['port']}\n{n['public']}" if n["public"] != n["port"] else n["port"],
-             f"{node_label(n)}\n{n['tag']}", status_label(n), f"{n['ttl']}\n{n['expires']}",
-             "\n".join((n["total"], n["used"], n["left"])), n["percent"], n["quota"], n["ip"],
-             n["bw"], n["access"], n["wg"]) for n in selected], right=(0, 4, 5))
-        if not selected:
-            print("当前筛选无节点。")
-        print("F 筛选 · S 排序 · R 刷新 · D 异常或非监听 · V 原生命令明细 · 可直接输入端口")
-        command = prompt("输入端口管理，0 返回", "0").upper()
-        if command == "0":
-            return
-        if command == "F":
-            view = choose("筛选", [(label, key) for key, (label, _) in filters.items()]) or view
-        elif command == "S":
-            sort = choose("排序", [(label, key) for key, (label, _) in sorts.items()]) or sort
-        elif command in filters:
-            view = command
-        elif command in sorts:
-            sort = command
-        else:
-            try:
-                if command == "V":
-                    if api.MAIN.is_file():
-                        api.run("hy2_audit.sh", check=False)
-                    if available(api, "socks5"):
-                        api.run("socks5", "audit", check=False)
-                    continue
-                if command != "R":
-                    node = find(nodes, command)
-                    if node is not None:
-                        node_menu(api, node)
-                nodes = snapshot(api)
-            except operation_errors(api) as error:
-                print(f"未完成：{error}")
+        rows = [(f"{'●' if name in selected else '○'} {api.COMPONENTS[name][0]}", name)
+                for name in extra]
+        choice = choose("选择组件", [("完成选择", "done"), *rows])
+        if choice is None:
+            return None
+        if choice == "done":
+            return selected
+        selected.symmetric_difference_update({choice})
 
 
-def find(nodes, selected, *, disambiguate=True):
-    selected = port(selected)
-    matches = [node for node in nodes if selected == node["port"] or (disambiguate and selected == node["public"])]
-    if not matches:
-        raise ValueError(f"找不到端口 {selected} 对应的节点。")
-    if len(matches) == 1:
-        return matches[0]
-    if not disambiguate:
-        raise ValueError(f"端口 {selected} 对应多个节点，请逐个管理。")
-    return choose("端口匹配多个节点，请核对本机和公网端口", [
-        (f"{node_label(n)} · {n['tag']} · 本机 {n['port']} / 公网 {n['public']}", n) for n in matches])
+def installation(api):
+    rows = [("普通 HY2", "hy2"), ("HY2 + WG-NAT", "wg"),
+            ("独立 SOCKS5", "socks"), ("自选组件", "custom"), ("高级 WG-NAT 部署", "advanced")]
+    submenu(api, "安装或补装", rows, lambda role: install_role(api, role))
 
 
-def manage_port(api, selected):
-    if selected not in ("", "0"):
-        port(selected)
-        node = find(snapshot(api), selected)
-        if node is not None:
-            node_menu(api, node)
+def install_role(api, role):
+    presets = {
+        "hy2": (["hy2"], ["traffic", "guard", "abuse", "portbw"]),
+        "wg": (["wg"], ["traffic", "guard", "abuse", "portbw"]),
+        "advanced": (["wg"], ["traffic", "guard", "abuse", "portbw"]),
+        "socks": (["socks5"], ["portbw"]),
+        "custom": ([], list(api.COMPONENTS)),
+    }
+    required, extras = presets[role]
+    selected = select_modules(api, (), extras)
+    if selected is None or not (selected or required):
+        return
+    wg_port = None
+    if role == "advanced":
+        if api.installed("wg"):
+            raise api.Failure("高级部署只用于首次接入。现有接口可从 WG 出口管理查看与维护。")
+        value = integer(api, "VPS WG 端口（默认 51820）", 1, 65535, optional=True)
+        wg_port = int(value) if value else None
+    choices = set(required) | selected
+    print("选定：" + "、".join(api.COMPONENTS[name][0] for name in api.COMPONENTS if name in choices))
+    api.start(choices, argparse.Namespace(domain=None, core_version=None, tls=None, email=None,
+                                          cert=None, key=None, wg_port=wg_port))
+    return False
 
 
-def subscriptions(api):
-    links = []
-    for node in snapshot(api):
-        if node.get("kind", "hy2") != "hy2":
-            continue
-        if (node["listening"] != "yes" or node["quota"] in {"用尽", "防护异常"} or "暂停" in node["access"]
-                or (node["landing"] == "nat" and node["wg"] != "健康")
-                or (node["tag"] != "hy2" and int(node["meta"]["EXPIRE_EPOCH"]) <= time.time())):
-            continue
-        path = MAIN_LINK if node["tag"] == "hy2" else node["path"].with_suffix(".url")
-        if path.is_file():
-            links.extend(line for line in path.read_text(encoding="utf-8").splitlines()
-                         if line.startswith(("hy2://", "hysteria2://")))
-    body = "\n".join(links)
-    api.atomic(ACTIVE_SUBSCRIPTION, base64.b64encode(body.encode()) + b"\n")
-    print(body or "当前没有有效节点。")
-    print(f"Base64 订阅文件 {ACTIVE_SUBSCRIPTION}")
-
-
-def reset_table(api, selected=None):
-    now = int(time.time())
+def node_rows(api, which=None, *, records=None):
     rows = []
-    for n in snapshot(api):
-        if selected is not None and n["port"] != selected:
+    if which in (None, "hy2"):
+        hy2 = DATA["hy2_records"](api) if records is None else (n for n in records if n["kind"] == "hy2")
+        for n in hy2:
+            label = "HY2 主节点" if n["main"] else f"{n['label']} · {n['meta'].get('ID', n['id'])}"
+            rows.append((f"{label} · {n['port']}", n))
+    if which in (None, "socks5"):
+        socks = DATA["socks_records"](api) if records is None else (n for n in records if n["kind"] == "socks5")
+        for n in socks:
+            item = n if records is not None else dict(kind="socks5", id=n["id"], port=str(n["port"]),
+                public=str(n["public_port"]), main=False, instance=n.get("instance"), label="SOCKS5",
+                unit=f"socks5-@{n['id']}.service")
+            rows.append((f"SOCKS5 · {item['id']} · {item['port']}", item))
+    return rows
+
+
+def templates_for_menu(data):
+    templates = {}
+    for name, spec in data.items():
+        if not isinstance(spec, dict):
             continue
-        if n["kind"] == "socks5":
-            after = n.get("reset") or 0
-        else:
-            quota = ROOT / "quota" / f"{n['port']}.env"
-            data = fields(quota) if quota.is_file() else {}
-            after = int(data.get("NEXT_RESET_EPOCH", "0")) if int(data.get("RESET_INTERVAL_SECONDS", "0")) else 0
-        expires = n["expiry"]
-        if after > 0 and (expires is None or (now < expires and after < expires)):
-            when = VIEWS["timestamp"](after)
-            delta = after - now
-            remaining = VIEWS["countdown"](delta) if delta > 0 else "到点待执行"
-            rows.append((after, n["port"], node_label(n), when, remaining, n["quota"]))
-    table(("端口", "类型", "下次重置（北京时间）", "剩余", "配额状态"),
-          [row[1:] for row in sorted(rows)], right=(0,))
-    if not rows:
-        print("没有有效的自动重置计划。")
+        if "kind" in spec:
+            templates[name] = spec
+        elif "D" in spec:
+            templates[name] = dict(kind="wg" if spec.get("LANDING") == "nat" else "hy2",
+                                   duration=spec["D"], quota=spec.get("PQ_GIB", ""),
+                                   ip_limit=spec.get("IP_LIMIT", "0"),
+                                   sticky=spec.get("IP_STICKY_SECONDS", "120"),
+                                   family=spec.get("IP_VERSION", "4"))
+    return templates
 
 
-def resets(api):
-    def by_port():
-        selected = prompt("本机端口，0 返回", "0")
-        if selected != "0":
-            reset_table(api, port(selected))
+def public_host(api, value):
+    value = value.lower().rstrip(".")
+    try:
+        return str(ipaddress.IPv4Address(value))
+    except ValueError:
+        try:
+            return api.host(value)
+        except ValueError as error:
+            raise api.Failure("端点需要有效域名或 IPv4") from error
 
-    run_choice(api, "配额重置时间", [("查看全部节点", partial(reset_table, api)), ("按端口查询", by_port)])
 
-
-def create(api):
-    templates = api.read(TEMPLATES)
-    if templates:
-        print("模板 " + "、".join(sorted(templates)))
-    name = prompt("使用模板名称（留空新建）") if templates else ""
-    if name and name not in templates:
-        raise ValueError("找不到该模板。")
-    options = templates.get(name)
-    if options is None:
-        landing = prompt("出口 1. 直连  2. WG-NAT", "1") if available(api, "wg") else "1"
-        if landing not in ("1", "2"):
-            raise ValueError("无效的出口选项。")
-        family = number(prompt("入站地址族 4 或 6", "4"), 4, 6)
-        if family not in (4, 6):
-            raise ValueError("地址族需为 4 或 6。")
-        options = dict(D=str(number(prompt("有效期（小时）", "24"), 1, 596523) * 3600),
-                       IP_VERSION=str(family), PQ_GIB=prompt("配额 GiB（留空无限制）"),
-                       IP_LIMIT=str(number(prompt("来源 IP 数量上限", "0"), 0, 65535)),
-                       IP_STICKY_SECONDS=str(number(prompt("IP 占位时间（秒）", "120"), 1, 2147483647)),
-                       LANDING="nat" if landing == "2" else "local")
-    env = dict(options)
-    fixed = prompt("固定端口（留空自动分配）")
-    if fixed:
-        env.update(PORT_START=str(port(fixed)), PORT_END=str(port(fixed)))
-    identifier = prompt("节点名（留空自动生成）")
-    if identifier:
-        env["id"] = identifier
-    api.run("hy2_mktemp.sh", env=env)
-    if not name:
-        name = prompt("另存为模板（留空跳过）")
-        if name:
-            if name in templates and not confirm(f"覆盖模板 {name}"):
+def create_node(api):
+    kinds = [("HY2 临时节点", "hy2", api.MAIN.is_file()),
+             ("HY2 WG-NAT 临时节点", "wg", api.MAIN.is_file() and api.installed("wg")),
+             ("SOCKS5 账号", "socks5", api.installed("socks5"))]
+    path = api.STATE / "templates.json"
+    allowed = {kind for _, kind, present in kinds if present}
+    while True:
+        templates = templates_for_menu(api.read(path))
+        choices = [(label, ("new", kind)) for label, kind, present in kinds if present]
+        choices += [(f"模板 · {name}（{spec['kind']}）", ("load", name))
+                    for name, spec in sorted(templates.items()) if spec["kind"] in allowed]
+        if templates:
+            choices.append(("删除模板", ("delete", "")))
+        selected = choose("创建节点", choices)
+        if selected is None:
+            return
+        try:
+            if create_selected_node(api, path, templates, selected) is False:
                 return
-            templates[name] = options
-            api.save(TEMPLATES, templates)
+        except (api.Failure, ValueError, OSError, subprocess.SubprocessError) as error:
+            print(f"未完成：{error}")
 
 
-def hy2_access_table(api, p=None):
-    data = api.read(FIREWALL)
-    rows = [(target, label, value) for key, label in (("bans", "黑名单"), ("allowed", "白名单"))
-            for target, addresses in data.get(key, {}).items() for value in addresses
-            if p is None or str(p) == str(target)]
-    rows.extend((target, "暂停", "所有 UDP 来源") for target in data.get("paused", []) if p is None or p == target)
-    table(("端口", "UDP 规则", "来源"), sorted(rows, key=lambda row: int(row[0])), right=(0,))
-    if not rows:
-        print("没有登记的 HY2 访问规则。")
-
-
-def protection(api, node):
-    p = node["port"]
-
-    def change(command, addresses=()):
-        if callable(addresses):
-            addresses = addresses()
-        if confirm(f"对 HY2 UDP 端口 {p} 执行本项访问限制操作"):
-            with node_lock():
-                check_hy2_identity(node)
-                api.run("hy2-guard", command, p, *addresses)
-
-    actions = [
-        ("查看端口访问规则", partial(hy2_access_table, api, p)),
-        ("屏蔽来源", partial(change, "ban", lambda: (prompt("IP 或 CIDR"),))),
-        ("解除来源屏蔽", partial(change, "unban", lambda: (prompt("IP 或 CIDR"),))),
-        ("清空此端口黑名单", partial(change, "clear")),
-        ("设置 UDP 白名单", partial(change, "allow", lambda: prompt("IP/CIDR（空格分隔）").split())),
-        ("解除白名单", partial(change, "unallow")),
-        ("暂停端口", partial(change, "pause")),
-        ("恢复端口", partial(change, "resume")),
-    ]
-    run_choice(api, f"端口 {p} · HY2 访问限制", actions)
+def create_selected_node(api, path, templates, selected):
+    operation, value = selected
+    if operation == "delete":
+        name = choose("删除模板", [(name, name) for name in sorted(templates)])
+        if name and confirm(f"删除模板 {name}？"):
+            with api.deployment_lock():
+                templates = api.read(path)
+                templates.pop(name, None)
+                api.save(path, templates)
+        return
+    if operation == "new":
+        seconds = choose("有效期单位", [("分钟", 60), ("小时", 3600), ("天", 86400)])
+        if seconds is None:
+            return
+        amount = integer(api, "有效期", 1)
+        quota = decimal(api, "配额 GiB（留空表示不限制）", optional=True)
+        limit = integer(api, "来源 IP 数量（0 表示不限制）", default="0")
+        sticky = integer(api, "IP 占位秒数", 1, default="120") if limit != "0" else "120"
+        spec = {"kind": value, "duration": str(int(amount) * seconds), "quota": quota,
+                "ip_limit": limit, "sticky": sticky, "family": "4"}
+        if value != "socks5" and (fields(api.MAIN).get("HY_IPV6_DOMAIN") or fields(api.DEFAULTS).get("HY_IPV6_DOMAIN")):
+            if confirm("使用 IPv6 入站？"):
+                spec["family"] = "6"
+    else:
+        spec = templates[value]
+    keep = False
+    fixed = integer(api, "监听端口（留空自动分配）", 1, 65535, optional=True)
+    while fixed:
+        check = (json.loads(api.run(POLICY, "inspect", fixed, capture=True))
+                 if Path(POLICY).is_file() else {"reasons": [], "keep": False})
+        if any(n["port"] == fixed for n in DATA["hy2_records"](api)):
+            check = {"reasons": [*check["reasons"], "HY2 节点"], "keep": False}
+        if not check["reasons"]:
+            break
+        print(f"端口 {fixed} 现状："+"、".join(check["reasons"]))
+        choices = [("更换端口或重新选择", "retry"), ("查看并处理端口的防火墙规则", "firewall")]
+        if api.installed("portbw"):
+            choices.append(("查看并处理此端口限速", "limiter"))
+        if check["keep"]:
+            choices.insert(0, ("保留独立规则并继续", "keep"))
+        change = choose("端口有占用或残留", choices)
+        if change == "keep" and confirm(f"为新节点有意保留端口 {fixed} 的独立规则？"):
+            keep = True
+            break
+        if change == "firewall":
+            firewall(api, fixed)
+        elif change == "limiter":
+            limiter(api, fixed)
+        elif change is None:
+            return
+        elif change == "retry":
+            fixed = integer(api, "监听端口（留空自动分配）", 1, 65535, optional=True)
+    env = {"D": spec["duration"], "IP_LIMIT": spec["ip_limit"], "IP_STICKY_SECONDS": spec["sticky"]}
+    if keep:
+        env["JIESHU_KEEP_PORT_RULES"] = "1"
+    if spec["quota"]:
+        env["PQ_GIB"] = spec["quota"]
+    if spec["kind"] == "socks5":
+        args = ["socks5", "add"]
+        if fixed:
+            args += ["--port", fixed]
+        if confirm("指定 SOCKS5 公网地址和端口映射？"):
+            args += ["--host", public_host(api, field("公网域名或 IPv4")),
+                     "--public-port", integer(api, "公网映射端口", 1, 65535)]
+        api.run(*args, env=env)
+    else:
+        env["IP_VERSION"] = spec["family"]
+        if fixed:
+            env.update(PORT_START=fixed, PORT_END=fixed)
+        env["LANDING"] = "nat" if spec["kind"] == "wg" else "local"
+        api.run("hy2_mktemp.sh", env=env)
+    if operation == "new":
+        name = field("保存为模板的名称（留空跳过）")
+        if name:
+            if len(name) > 48 or not name.isprintable():
+                print("节点已创建。模板名称需为不超过 48 个可显示字符。")
+                return False
+            with api.deployment_lock():
+                templates = api.read(path)
+                if name not in templates or confirm(f"覆盖模板 {name}？"):
+                    templates[name] = spec if spec["kind"] == "socks5" else dict(
+                        LANDING=env["LANDING"], D=spec["duration"], PQ_GIB=spec["quota"],
+                        IP_LIMIT=spec["ip_limit"], IP_STICKY_SECONDS=spec["sticky"], IP_VERSION=spec["family"])
+                    api.save(path, templates)
+    return False
 
 
 @contextmanager
@@ -436,27 +287,13 @@ def node_lock(name="temp"):
         os.close(fd)
 
 
-def check_hy2_identity(node):
-    try:
-        current = fields(node["path"])
-    except FileNotFoundError as error:
-        raise ValueError("节点已不存在。") from error
-    keys = ("TAG", "CREATE_EPOCH", "INSTALL_EPOCH", "PORT", "MAIN_PORT", "PASSWORD", "MAIN_PASSWORD")
-    if not current or any(current.get(key) != node["meta"].get(key) for key in keys):
-        raise ValueError("节点实例已变化，请从总览重新选择。")
-    return current
-
-
-def renew(api, node):
-    hours = number(prompt("增加有效期（小时）"), 1, 596523)
-    if not confirm(f"续期端口 {node['port']}"):
-        return
+def renew(api, node, seconds):
     with node_lock(), node_lock("quota"):
-        meta = check_hy2_identity(node)
+        meta = DATA["check_hy2_identity"](api, node)
         expires = int(meta["EXPIRE_EPOCH"])
         if expires <= int(time.time()):
             raise ValueError("节点已到期。")
-        new_expiry = expires + hours * 3600
+        new_expiry = expires + int(seconds)
         duration = new_expiry - int(meta["CREATE_EPOCH"])
         if not 0 < duration <= 2147483647:
             raise ValueError("累计有效期超出范围。")
@@ -474,7 +311,7 @@ def renew(api, node):
         quota = ROOT / "quota" / f"{node['port']}.env"
         if quota.is_file():
             quota_data = fields(quota)
-            if quota_data.get("OWNER_KIND") != "temp" or quota_data.get("OWNER_TAG") != node["tag"]:
+            if quota_data.get("OWNER_KIND") != "temp" or quota_data.get("OWNER_TAG") != node["id"]:
                 raise ValueError("现有配额归属与临时节点不符。")
             original_quota = quota.read_bytes()
             api.atomic(quota, updated(quota))
@@ -489,18 +326,10 @@ def renew(api, node):
     print("续期完成，原配额周期、连接地址和凭据继续有效。")
 
 
-def rates():
-    options = (("up", "上传 Mbps", "40"), ("down", "下载 Mbps", "40"),
-               ("auto-up", "降档上传 Mbps", "18"), ("auto-down", "降档下载 Mbps", "18"),
-               ("trigger", "触发阈值 %", "90"), ("after", "触发持续时间", "45s"),
-               ("hold", "保护时长", "120s"), ("cooldown", "冷却时长", "60s"))
-    return [item for key, label, default in options for item in (f"--{key}", prompt(label, default))]
-
-
 def node_policy(api, node, *arguments, remove=False):
     p = node["port"]
     with node_lock():
-        current = check_hy2_identity(node)
+        current = DATA["check_hy2_identity"](api, node)
         owner = current.get("PORTBW_OWNER")
         if remove:
             args = ("delete-owned", p, owner) if owner else ()
@@ -519,531 +348,706 @@ def node_policy(api, node, *arguments, remove=False):
                 check=False)
 
 
-def socks_call(api, node, command, *args):
-    # Native SOCKS5 commands validate this token while holding their manager lock.
-    ref = node["port"] if node["tag"].isdecimal() else node["tag"]
-    api.run("socks5", command, ref, *args, env={"JIESHU_EXPECT_INSTANCE": node["instance"]})
+POLICY = "/usr/local/lib/jieshu-portstate.py"
 
 
-def socks_policy(api, node, *command, env=None):
-    api.run(SOCKS_POLICY, "manage", node["port"], node["instance"], *command, env=env)
+def access_target(api, port, node=None):
+    if node is not None:
+        return node, True
+    matches = [n for _, n in node_rows(api) if n["port"] == port]
+    if len(matches) > 1:
+        return choose("此端口匹配多个节点，请核对本机和公网端口",
+                      [(f"{n['label']} · {n['id']} · {port}", n) for n in matches]), True
+    return (matches[0], True) if matches else (None, False)
 
 
-def limit_history(api, p=None):
-    def show(recent):
-        args = ["journalctl", "--no-pager", "-o", "short-iso"]
-        if recent:
-            args.append("--since=-24h")
-        if p is not None:
-            args.append(f"--grep=^({p} (up|down):|port={p} )")
-        api.run(*args, "-u", "portbw-tbf.service", "+", "SYSLOG_IDENTIFIER=hy2-portbw",
-                env={"TZ": "Asia/Shanghai"}, check=False)
-
-    run_choice(api, "限速历史", [
-        ("最近 24 小时", partial(show, True)), ("全部留存日志", partial(show, False)),
-    ])
+def owned_command(api, node, *args, env=None):
+    if args[0] == "portbw" and Path("/usr/local/sbin/portbw").resolve() == Path("/usr/local/lib/portbw/portbw.py"):
+        raise api.Failure("旧版常驻 portbw 只支持独立端口策略，请使用其独立命令管理。")
+    if node["kind"] == "hy2":
+        node_policy(api, node, *args[1:], remove=args[1] == "del")
+    else:
+        if not node.get("instance"):
+            raise api.Failure("无法确认所选节点实例。")
+        api.run(POLICY, "manage", node["port"], node["instance"], *args, env=env)
 
 
-def live_limit(api, p):
-    print("实时刷新采样和保护倒计时，按 Ctrl+C 返回。")
+def firewall(api, selected_port=None, *, node=None):
+    rows = [("查看端口封禁", "pause-list"), ("查看来源黑名单", "black-list"),
+            ("查看来源白名单", "white-list"), ("封禁端口", "pause"), ("恢复端口", "unpause"),
+            ("加入黑名单", "black-add"), ("移出黑名单", "black-del"), ("清空端口黑名单", "black-clear"),
+            ("添加或替换端口白名单", "white-set"), ("解除端口白名单", "white-del")]
+    if selected_port is None:
+        if api.installed("socks5"):
+            rows.append(("从 SOCKS5 成功访问历史创建白名单", "white-history"))
+        rows.append(("批量解除全部来源白名单", "white-clear"))
+    labels = {action: label for label, action in rows}
+    submenu(api, "访问限制", rows,
+            lambda op: firewall_action(api, op, labels[op], selected_port, node))
+
+
+def clear_whitelists(api):
+    report = api.script(FIREWALL_SCRIPT, "white-list", capture=True)
+    extra = VIEWS["hy2_firewall_rows"](api, "white-list")
+    VIEWS["whitelist_view"](report, extra=extra)
+    socks = list(dict.fromkeys(re.findall(r"(?m)^【端口 (\d+)】", report)))
+    udp = DATA["guard_state"](api)
+    if udp is None:
+        raise api.Failure("无法读取 HY2 白名单配置。")
+    if (socks or udp["allowed"]) and field("这些端口将不再限制来源 IP。输入 全部 确认") == "全部":
+        with node_lock() if udp["allowed"] else nullcontext():
+            if DATA["guard_state"](api) != udp:
+                raise api.Failure("白名单范围已变化，请重新预览或逐端口处理")
+            if socks:
+                api.script(FIREWALL_SCRIPT, "white-del", "--all", env={"JIESHU_WHITE_REMOVE_PORTS": ",".join(socks)})
+            for p in udp["allowed"]:
+                api.run("hy2-guard", "unallow", p)
+
+
+def firewall_action(api, operation, label, selected_port, node):
+    if operation == "white-clear":
+        clear_whitelists(api)
+        return
+    if operation == "white-history":
+        runpy.run_path(str(SOURCE / "hy2-socks-history.py"))["menu"](api, integer, confirm, VIEWS)
+        return
+    if operation.endswith("-list"):
+        extra = VIEWS["hy2_firewall_rows"](api, operation)
+        if operation == "white-list":
+            VIEWS["whitelist_view"](api.script(FIREWALL_SCRIPT, operation, capture=True), selected_port, extra=extra)
+        else:
+            VIEWS["blacklist_view" if operation == "black-list" else "pause_view"](api, selected_port, extra=extra)
+        return
+    p = selected_port or integer(api, "本机监听端口（请核对，尤其是 SSH 端口）", 1, 65535)
+    target, managed = access_target(api, p, node)
+    if managed and target is None:
+        return
+    hy2 = target and target["kind"] == "hy2"
+    env = {"PORT": p, "P": p}
+    addresses = []
+    if operation in ("black-add", "black-del"):
+        addresses = field("IPv4 或规范 CIDR，多个用空格分隔").split()
+        if not addresses:
+            raise api.Failure("至少输入一个来源地址。")
+        network = ipaddress.ip_network if hy2 else ipaddress.IPv4Network
+        addresses = [str(network(item)) for item in addresses]
+        env["IPS"] = " ".join(addresses)
+    if operation == "white-set":
+        protocols = [("TCP", "tcp"), ("UDP", "udp"), ("TCP 和 UDP", "both")]
+        proto = choose("协议范围", protocols[1:2] if hy2 else protocols)
+        if not proto:
+            return
+        v4 = field("允许的 IPv4 列表，空格分隔；留空拦截非回环 IPv4").split()
+        v6 = field("允许的 IPv6 列表，空格分隔；留空拦截非回环 IPv6").split()
+        if not (v4 or v6):
+            raise api.Failure("至少输入一个放行地址。")
+        ips4, ips6 = [str(ipaddress.IPv4Address(item)) for item in v4], [str(ipaddress.IPv6Address(item)) for item in v6]
+        addresses = [*ips4, *ips6]
+        env.update(PROTO=proto, IPS4=" ".join(ips4), IPS6=" ".join(ips6))
+    if not confirm(f"{label}，目标本机端口 {p}，继续？"):
+        return
+    if hy2:
+        if not api.installed("guard"):
+            raise api.Failure("请先安装黑白名单与端口封禁组件。")
+        actions = {"pause": "pause", "unpause": "resume", "black-add": "ban", "black-del": "unban",
+                   "black-clear": "clear", "white-set": "allow", "white-del": "unallow"}
+        with node_lock():
+            DATA["check_hy2_identity"](api, target)
+            if operation in ("black-add", "black-del"):
+                for address in addresses:
+                    api.run("hy2-guard", actions[operation], p, address)
+            else:
+                api.run("hy2-guard", actions[operation], p, *addresses)
+    elif target and operation == "pause":
+        api.run(POLICY, "pause", p, target["instance"])
+    elif target:
+        owned_command(api, target, "bash", SOURCE / FIREWALL_SCRIPT, operation, env=env)
+    else:
+        if any(n["port"] == p for _, n in node_rows(api)):
+            raise api.Failure("端口现已分配给节点，请重新选择。")
+        api.script(FIREWALL_SCRIPT, operation, env=env)
+
+
+def auto_limit_options(api, *, after="45s"):
+    parameters = (
+        ("up", "基础上传 Mbps", "40"), ("down", "基础下载 Mbps", "40"),
+        ("trigger", "触发阈值百分比", "100"), ("after", "连续触发时长（秒填 s，分钟填 m）", after),
+        ("auto-up", "降档上传 Mbps", "18"), ("auto-down", "降档下载 Mbps", "18"),
+        ("hold", "保护时长（如 120s）", "120s"), ("cooldown", "冷却时长（如 0s）", "0s"),
+    )
+    profile = choose("自动限速参数", [("使用默认值", "default"), ("自定义", "custom")])
+    if not profile:
+        return None
+    options = {}
+    for flag, label, default in parameters:
+        options[flag] = field(label, default) if profile == "custom" else default
+    return options
+
+
+def auto_limit_args(options):
+    return [part for flag, value in options.items() for part in (f"--{flag}", value)]
+
+
+def limit_history(api, port=None):
+    submenu(api, "查询时段", [("最近 24 小时", "recent"), ("全部留存日志", "all")],
+            lambda scope: limit_history_query(api, port, scope))
+
+
+def limit_history_query(api, port, scope):
+    args = ["journalctl", "--no-pager", "-u", "portbw-tbf.service", "-o", "short-iso"]
+    if scope == "recent":
+        args.append("--since=24 hours ago")
+    if port:
+        args.append(f"--grep=^{port} (up|down):")
+    api.run(*args, env={"TZ": "Asia/Shanghai"}, check=False)
+
+
+def live_limit(api, port, view):
+    print("实时刷新当前速率、采样和计时，按 Ctrl+C 返回。")
     try:
         while True:
             print(time.strftime("%H:%M:%S"))
-            if not VIEWS["limit_view"](api, p, detailed=True):
+            if not view(api, port, detailed=True):
                 return
             time.sleep(2)
     except KeyboardInterrupt:
         print()
 
 
-def port_limit(api, node):
-    p = node["port"]
-
-    def change(*command, remove=False):
-        if not confirm(f"修改端口 {p} 的限速策略"):
-            return
-        if node["kind"] == "socks5":
-            socks_policy(api, node, "portbw", *command)
-        else:
-            node_policy(api, node, *command, remove=remove)
-
-    run_choice(api, f"端口 {p} · 限速", [
-        ("查看现有限速", partial(VIEWS["limit_view"], api, p)),
-        ("查看自动降档与内核状态", partial(VIEWS["limit_view"], api, p, detailed=True)),
-        ("实时查看采样和保护倒计时", partial(live_limit, api, p)),
-        ("限速历史", partial(limit_history, api, p)),
-        ("静态限速（Mbps）", lambda: change("set", p, prompt("上传 Mbps"), prompt("下载 Mbps"))),
-        ("修改上传限速", lambda: change("up", p, prompt("上传 Mbps"))),
-        ("修改下载限速", lambda: change("down", p, prompt("下载 Mbps"))),
-        ("启用自动降档（Mbps）", lambda: change("auto", "set", p, *rates())),
-        ("关闭自动降档", lambda: change("auto", "off", p)),
-        ("解除节点限速", lambda: change("del", p, remove=True)),
-    ])
-
-
 def batch_limit(api):
-    selected = [n for n in snapshot(api) if n["landing"] == "nat" and n["listening"] == "yes"]
-    if not selected:
-        print("没有可设置限速的 WG-NAT 临时节点。")
+    submenu(api, "批量端口限速", [("为 WG-NAT 临时节点设置自动限速", "wg"),
+                                  ("解除本机全部 portbw 限速", "clear")],
+            lambda action: batch_limit_action(api, action))
+
+
+def batch_limit_action(api, action):
+    if action == "clear":
+        if confirm("解除本机所有 portbw 限速（包括独立策略）？"):
+            api.script("portbw-install.sh", "clear")
         return
+    targets = [n for label, n in node_rows(api, "hy2") if label.startswith("WG-NAT · ")]
     protected = {22, 443}
     connection = os.environ.get("SSH_CONNECTION", "").split()
     if len(connection) == 4 and connection[-1].isdigit():
         protected.add(int(connection[-1]))
-    ports = [node["port"] for node in selected]
+    ports = [int(n["port"]) for n in targets]
     if protected.intersection(ports) or len(set(ports)) != len(ports):
-        raise ValueError("此批次含受保护端口或重复端口，未应用。")
-    options = rates()
-    if confirm("为这些 WG-NAT 端口设置自动降档 " + "、".join(map(str, ports))):
-        completed = 0
-        for node in selected:
-            try:
-                node_policy(api, node, "auto", "set", node["port"], *options)
-                completed += 1
-            except operation_errors(api) as error:
-                print(f"{node['port']}：{error}")
-        print(f"完成 {completed} 个，未完成 {len(selected) - completed} 个。")
-
-
-DELETED = object()
-
-
-def delete_node(api, node):
-    if node["kind"] == "socks5":
-        socks_call(api, node, "del")
-    else:
-        with node_lock():
-            check_hy2_identity(node)
-            api.run("hy2_cleanup_one.sh", node["tag"], env={"FORCE": "1", "HY2_TEMP_LOCK_HELD": "1"})
-    return DELETED
-
-
-def batch_nodes(api, pending=False):
-    nodes = [n for n in snapshot(api) if n["tag"] != "hy2" or n["kind"] == "socks5"]
-    if pending:
-        nodes = [n for n in nodes if (n["kind"] == "hy2" and n["listening"] != "yes") or
-                 (n["kind"] == "socks5" and (n["phase"] == "deleting" or n["expiry"] <= time.time()))]
-    table(("本机端口", "类型", "节点", "状态", "到期北京时间"),
-          [(n["port"], node_label(n), n["tag"], status_label(n), n["expires"]) for n in nodes], right=(0,))
-    if not nodes:
-        print("暂无可选节点。")
+        raise api.Failure("此批次含受保护端口或重复端口，未应用。")
+    if not targets:
+        print("没有可选的 WG-NAT 临时节点。")
         return
-    targets = prompt("输入待删除的本机端口（空格分隔），0 返回", "0")
-    if targets == "0":
+    options = auto_limit_options(api, after="60s")
+    if options is None or not confirm("为以下端口设置自动限速并重设其限速状态？"
+                                          + "、".join(map(str, sorted(ports)))):
         return
-    ports = dict.fromkeys(port(item) for item in targets.split())
-    selected = [find(nodes, str(p), disambiguate=False) for p in ports]
-    if not confirm("永久删除这些节点及其所属规则 " + "、".join(f"{n['tag']}({n['port']})" for n in selected)):
-        return
-    completed = 0
-    for node in selected:
+    applied = 0
+    for n in targets:
         try:
-            delete_node(api, node)
-            completed += 1
-        except operation_errors(api) as error:
-            print(f"{node['port']} 未删除或待恢复：{error}")
-    print(f"完成 {completed} 个，未完成 {len(selected) - completed} 个。")
+            owned_command(api, n, "portbw", "auto", "set", n["port"], *auto_limit_args(options))
+            applied += 1
+        except (api.Failure, OSError, subprocess.SubprocessError) as error:
+            print(f"端口 {n['port']} 未更新：{error}")
+    print(f"已更新 {applied} 个端口，未更新 {len(ports) - applied} 个。")
 
 
-def pending_nodes(api):
-    actions = [("查看待清理节点并重试清理", partial(batch_nodes, api, True)),
-               ("选择临时节点批量删除", partial(batch_nodes, api))]
-    if available(api, "portbw"):
-        actions.append(("为 WG-NAT 临时节点批量设置自动降档", partial(batch_limit, api)))
-    run_choice(api, "批量节点管理", actions)
+def limiter(api, selected_port=None, *, node=None):
+    actions = [("查看现有限速", "report"), ("查看限速历史", "logs"),
+               ("查看自动限速状态", "auto-status"), ("实时查看采样和保护倒计时", "live"),
+               ("设置静态限速", "set"), ("修改上传限速", "up"), ("修改下载限速", "down"),
+               ("启用自动限速", "auto"), ("关闭自动限速", "off"), ("取消此端口限速", "del")]
+    if not selected_port:
+        actions.extend((("核查全部限速的内核规则", "audit"), ("批量限速", "batch")))
+    submenu(api, "端口限速", actions,
+            lambda action: limit_action(api, action, selected_port, node))
 
 
-def node_details(node):
-    meta = node["meta"]
-    address = meta.get("host") if node["kind"] == "socks5" else (
-        meta.get("SERVER_ADDR") or meta.get("PUBLIC_DOMAIN") or meta.get("HY_DOMAIN"))
-    table(("项目", "详情"), [
-        ("节点", node["tag"]), ("类型", node_label(node)), ("运行状态", status_label(node)),
-        ("连接地址", address or "—"), ("本机 / 公网端口", f"{node['port']} / {node['public']}"),
-        ("到期北京时间", node["expires"]),
-        ("剩余有效期", node["ttl"]), ("配额防护", node["quota"]),
-        ("总配额 / 已用 / 剩余", f"{node['total']} / {node['used']} / {node['left']}"),
-        ("来源 IP 占位", node["ip"]), ("访问限制", node["access"]),
-        ("端口限速", node["bw"]), ("WG 出口", node["wg"]),
-    ])
-
-
-def node_traffic(api, command, selector):
-    run_choice(api, "每日流量查询", [
-        ("查看逐日明细", lambda: api.run(command, selector)),
-        ("显示完整历史 JSON", lambda: api.run(command, selector, "--json")),
-    ])
-
-
-def hy2_actions(api, node):
-    p = node["port"]
-    tag = node["tag"]
-
-    def checked(*command):
-        # The native quota and IP helpers take their own HY2 locks.
-        check_hy2_identity(node)
-        api.run(*command)
-
-    def quota_value():
-        size = prompt("总配额 GiB")
-        if confirm(f"设置端口 {p} 的配额并清零本期已用流量"):
-            checked("pq_add.sh", p, size)
-
-    def link():
-        check_hy2_identity(node)
-        path = MAIN_LINK if tag == "hy2" else node["path"].with_suffix(".url")
-        print(path.read_text(encoding="utf-8").strip())
-
-    actions = [
-        ("查看节点详情", partial(node_details, node)), ("查看原生连接链接", link),
-        ("查看节点日志", lambda: api.run("journalctl", "--no-pager", "-n", "40", "-u", node["unit"])),
-        ("配额详情", lambda: api.run("pq_audit.sh", p)),
-        ("查看来源 IP 占位", lambda: api.run("hy2_audit.sh", "--occupancy", p)),
-        ("设置总配额并清零本期用量", quota_value),
-        ("取消配额", lambda: checked("pq_del.sh", p) if confirm(f"取消端口 {p} 的配额") else None),
-        ("设置来源 IP 限制", lambda: checked("ip_set.sh", p, prompt("IP 数量上限"), prompt("占位秒数", "120"))),
-        ("取消来源 IP 限制", lambda: checked("ip_del.sh", p) if confirm(f"取消端口 {p} 的 IP 限制") else None),
-    ]
-    if tag != "hy2":
-        actions.extend([
-            ("调整本期剩余配额", lambda: checked("pq_keepcycle.sh", p, prompt("本期剩余 GiB"), "--remaining")
-             if confirm(f"调整端口 {p} 的本期余额") else None),
-            ("续期", partial(renew, api, node)),
-            ("永久删除节点", lambda: delete_node(api, node) if confirm(f"永久删除端口 {p} 的节点") else None),
-        ])
-    if available(api, "traffic"):
-        actions.append(("每日流量查询", partial(node_traffic, api, "hy2_traffic", "main" if tag == "hy2" else p)))
-    if available(api, "abuse"):
-        actions.append(("UDP 访问与滥用审计", lambda: api.run(
-            "hy2-abuse", p, "--days", number(prompt("查询最近多少天", "7"), 1, 90))))
-    if available(api, "guard"):
-        actions.append(("访问限制与端口封禁", partial(protection, api, node)))
-    return actions
-
-
-def same_node(current, shown):
-    if (current["kind"], current["tag"], current["port"]) != (shown["kind"], shown["tag"], shown["port"]):
-        return False
-    if shown["kind"] == "socks5":
-        return current["instance"] == shown["instance"]
-    return all(current["meta"].get(key) == shown["meta"].get(key)
-               for key in ("CREATE_EPOCH", "INSTALL_EPOCH", "PASSWORD", "MAIN_PASSWORD"))
-
-
-def node_menu(api, node):
-    original = node
-    title = f"节点管理 · {node['tag']} · {node['port']}"
-    while True:
-        if node is None:
-            print("原节点已不存在或实例已变化。")
-            actions = [("重新查询原节点", lambda: None)]
+def limit_action(api, action, selected_port, node):
+    if action in ("report", "audit", "auto-status", "live"):
+        view = VIEWS["limit_view"]
+        if action == "audit":
+            view(api, audit=True)
+        elif action == "report":
+            view(api, selected_port)
         else:
-            table(("类型", "本机端口", "状态", "配额", "来源 IP", "到期北京时间"),
-                  [(node_label(node), node["port"], status_label(node), node["quota"], node["ip"], node["expires"])],
-                  right=(1,))
-            actions = socks_actions(api, node) if node["kind"] == "socks5" else hy2_actions(api, node)
-            if available(api, "portbw"):
-                actions.append(("端口限速", partial(port_limit, api, node)))
-        action = choose(title, actions)
-        if action is None:
-            return
-        try:
-            if action() is DELETED:
+            port = selected_port or integer(api, "限制的本机端口", 1, 65535)
+            if action == "live":
+                live_limit(api, port, view)
+            else:
+                view(api, port, detailed=True)
+        return
+    if action == "logs":
+        port = selected_port or integer(api, "输入本机端口（留空查询全部）", 1, 65535, optional=True)
+        limit_history(api, port)
+        return
+    if action == "batch":
+        batch_limit(api)
+        return
+    p = selected_port or integer(api, "限制的本机端口", 1, 65535)
+    target, managed = access_target(api, p, node)
+    if managed and target is None:
+        return
+    if action in ("set", "auto", "up", "down"):
+        if action == "set":
+            args = ["portbw", "set", p, decimal(api, "上传 Mbps"), decimal(api, "下载 Mbps")]
+        elif action in ("up", "down"):
+            args = ["portbw", action, p, decimal(api, "上传 Mbps" if action == "up" else "下载 Mbps")]
+        else:
+            options = auto_limit_options(api)
+            if options is None:
                 return
-        except operation_errors(api) as error:
-            print(f"未完成：{error}")
+            args = ["portbw", "auto", "set", p, *auto_limit_args(options)]
+        if target:
+            owned_command(api, target, *args)
+        else:
+            api.run(*args)
+    elif confirm(f"调整端口 {p} 的限速？"):
+        args = ["portbw", "auto", "off", p] if action == "off" else ["portbw", "del", p]
+        if target:
+            owned_command(api, target, *args)
+        else:
+            api.run(*args)
+
+
+def find_port(api, value, rows=None):
+    if not re.fullmatch(r"[0-9]{1,5}", value) or not 1 <= int(value) <= 65535:
+        raise api.Failure("请输入 1 到 65535 的端口号")
+    port = str(int(value))
+    rows = node_rows(api) if rows is None else rows
+    candidates = [(label, n) for label,n in rows if port in (n["port"],n.get("public",n["port"]))]
+    if not candidates:
+        print(f"未找到端口 {port} 对应的节点")
+        return None
+    if len(candidates) == 1:
+        return candidates[0][1]
+    return choose("此端口匹配多个节点，请核对本机和公网端口",
+                  [(f"{label} · 公网 {n.get('public', n['port'])}", n) for label,n in candidates])
+
+
+def manage_node(api, node):
+    while node:
         try:
-            node = next((n for n in snapshot(api) if same_node(n, original)), None)
-        except operation_errors(api) as error:
-            print(f"刷新失败：{error}")
+            if not node_action(api, node):
+                return
+        except (api.Failure, ValueError, OSError, subprocess.SubprocessError) as error:
+            print(f"未完成：{error}")
 
 
-def setup(api):
+def node_action(api, node):
+    p, name, socks = node["port"], node["id"], node["kind"] == "socks5"
+    owner = node.get("instance")
+    ref = p if socks and name.isdecimal() else name
+    scope = {"JIESHU_EXPECT_INSTANCE": owner} if socks and owner else {}
+
+    def execute(*args, env=None, **kwargs):
+        if not socks and args[0] in ("pq_add.sh", "pq_del.sh", "pq_keepcycle.sh", "ip_set.sh", "ip_del.sh"):
+            DATA["check_hy2_identity"](api, node)
+        return api.run(*args, env={**(env or {}), **scope}, **kwargs)
+
+    actions = [("查看详情", "show"), ("查看连接链接", "link"),
+               ("设置总配额并清零", "quota"), ("取消配额", "quota-del"),
+               ("查询 IP 限制或占位", "ips"), ("设置 IP 限制", "ip-set"),
+               ("取消 IP 限制", "ip-del"),
+               ("查看当前 TCP 连接" if socks else "查看当前 UDP 监听", "connections"), ("查看节点运行日志", "logs"),
+               ("访问限制", "firewall")]
+    if api.installed("socks5" if socks else "traffic"):
+        actions.append(("每日流量", "traffic"))
+    if socks or api.installed("abuse"):
+        actions.append(("滥用 / 访问审计", "audit"))
+    if api.installed("portbw"):
+        actions.append(("端口限速", "limit"))
+    if not node["main"]:
+        actions.extend([("延长有效期", "renew"), ("仅清零已用流量", "quota-clear"),
+                        ("修改本期剩余流量", "quota-remaining"), ("删除节点", "delete")])
+        if not socks:
+            actions.append(("重设总配额并保留周期", "quota-reset"))
+    action = choose(f"管理 {name} · {p}", actions)
+    if action is None:
+        return False
+    if socks:
+        current = next((n for n in DATA["socks_records"](api) if n.get("id") == name), None)
+        if not owner or current is None or current.get("instance") != owner:
+            print("节点实例已变化，请从总览重新选择。")
+            return False
+    else:
+        DATA["check_hy2_identity"](api, node)
+    if action == "connections":
+        if socks:
+            report = execute("ss", "-Htn", "state", "established", f"( sport = :{p} )", capture=True)
+            VIEWS["tcp_connections"](report, p)
+        else:
+            report = execute("ss", "-Hlun", f"( sport = :{p} )", capture=True)
+            VIEWS["udp_listeners"](report, p)
+    elif action == "logs":
+        unit = node["unit"]
+        count = integer(api, "最近日志行数", 1, 1000, default="80")
+        execute("journalctl", "--no-pager", "-u", unit, "-n", count, "-o", "short-iso", env={"TZ": "Asia/Shanghai"})
+    elif action == "show":
+        if socks:
+            result = execute("socks5", "show", ref, capture=True, check=False)
+        else:
+            result = execute("hy2_audit.sh", "--tsv", *(("--tag", name) if not node["main"] else ()),
+                             capture=True, check=False)
+        VIEWS["node_detail"](node, result)
+    elif action == "link":
+        if socks:
+            execute("socks5", "link", ref)
+        else:
+            path = MAIN_LINK if node["main"] else node["path"].with_suffix(".url")
+            print(path.read_text(encoding="utf-8").strip())
+    elif action == "ips":
+        if socks:
+            execute("socks5", "ip-show", ref)
+        else:
+            execute("hy2_audit.sh", "--occupancy", p)
+    elif action == "ip-set":
+        limit = integer(api, "最大来源 IP 数量", 1)
+        sticky = integer(api, "占位秒数", 1, default="120")
+        execute(*(["socks5", "ip-set", ref, limit, sticky] if socks else ["ip_set.sh", p, limit, sticky]))
+    elif action == "ip-del":
+        if confirm(f"解除 {name} 的来源 IP 数量限制？"):
+            execute(*(["socks5", "ip-del", ref] if socks else ["ip_del.sh", p]))
+    elif action == "quota":
+        amount = decimal(api, "配额 GiB")
+        if confirm(f"设置 {name} 的配额为 {amount} GiB；原命令可能重置当前用量。继续？"):
+            execute(*(["socks5", "pq-set", ref, amount, "--confirm-reset"] if socks else ["pq_add.sh", p, amount]))
+    elif action == "quota-del":
+        if confirm(f"解除 {name} 的配额并清除本期配额状态？"):
+            execute(*(["socks5", "pq-del", ref] if socks else ["pq_del.sh", p]))
+    elif action == "renew":
+        unit = choose("续期时长单位", [("分钟", 60), ("小时", 3600), ("天", 86400)])
+        if unit:
+            seconds = str(int(integer(api, "延长时长", 1, 2147483647 // unit)) * unit)
+            if confirm(f"从端口 {p} 的原到期时间延长 {seconds} 秒？运行中的目标节点可能短暂断开。"):
+                if socks:
+                    execute("socks5", "renew", ref, seconds, "--confirm")
+                else:
+                    renew(api, node, seconds)
+    elif action in ("quota-reset", "quota-remaining", "quota-clear"):
+        value = "" if action == "quota-clear" else decimal(
+            api, "重置后配额 GiB" if action == "quota-reset" else "本期剩余 GiB")
+        if confirm(f"为端口 {p} 执行此次配额变更？原周期与每日真实流量记录保留。"):
+            if socks:
+                execute("socks5", "pq-clear" if action == "quota-clear" else "pq-remaining", ref,
+                        *([value] if value else []), "--confirm-reset")
+            else:
+                if action == "quota-clear":
+                    quota = fields(ROOT / "quota" / f"{p}.env")
+                    value = DATA["integer"](quota.get("ORIGINAL_LIMIT_BYTES"))
+                    if not value:
+                        raise api.Failure("此节点没有可清零的配额。")
+                    with localcontext() as context:
+                        context.prec = 64
+                        value = str(Decimal(value) / Decimal(1024 ** 3))
+                args = ["pq_keepcycle.sh", p, value]
+                if action == "quota-remaining":
+                    args.append("--remaining")
+                execute(*args)
+    elif action == "audit":
+        days = integer(api, "查询天数", 1, 90, default="7")
+        if socks:
+            def access_audit(report):
+                flags = []
+                if report == "access-errors":
+                    count = integer(api, "错误明细条数（0 显示全部）", 0, 10000, default="50")
+                    flags = ["--all"] if count == "0" else ["--limit", count]
+                execute("socks5", report, p, days, *flags)
+            submenu(api, "访问审计", [("访问概览", "access"), ("完整域名排行", "access-domains"),
+                                  ("错误码与明细", "access-errors")], access_audit)
+        else:
+            execute("hy2-abuse", p, "--days", days)
+    elif action == "traffic":
+        def node_traffic(mode):
+            execute("socks5-traffic" if socks else "hy2_traffic", "main" if node["main"] else p,
+                    *(("--json",) if mode == "json" else ()))
+        submenu(api, "每日流量查询", [("查看逐日明细", "table"), ("显示完整历史 JSON", "json")], node_traffic)
+    elif action == "delete":
+        if confirm(f"永久删除节点 {name}（端口 {p}）及其配额和 IP 限制？"):
+            if socks:
+                execute("socks5", "del", ref)
+            else:
+                delete_hy2(api, node)
+            return False
+    elif action == "firewall":
+        firewall(api, p, node=node)
+    elif action == "limit":
+        limiter(api, p, node=node)
+    return True
+
+
+def overview(api, views):
+    if not (api.MAIN.is_file() or api.installed("socks5")):
+        return
+    sort = "port"
+    selected = "all"
+    _, nodes = views["snapshot"](api)
     while True:
-        options = [name for name in api.COMPONENTS if not available(api, name)]
-        if not options:
-            print("可选组件均已安装。")
+        items = nodes.copy()
+        if selected == "soon":
+            items = [n for n in items if n["ttl"] is not None and 0 < n["ttl"] <= 7*86400]
+        elif selected == "quota":
+            items = [n for n in items if n["left"] == 0]
+        elif selected == "broken":
+            items = [n for n in items if views["abnormal"](n)]
+        items.sort(key=lambda n: (int(n["port"]),) if sort == "port" else
+                   ((n[sort] is None), n[sort] or 0, int(n["port"])))
+        views["render"](items)
+        if not items:
+            print("当前筛选无节点。")
+        value = input("输入端口管理，S 排序，F 筛选，R 刷新，D 原版明细，0 返回: ").strip().lower()
+        if value in ("", "0"):
             return
-        print("可选组件 " + "  ".join(f"{i}. {api.COMPONENTS[name][0]}" for i, name in enumerate(options, 1)))
-        text = prompt("选择组件编号（空格分隔），0 返回", "0")
-        if text == "0":
+        if value == "s":
+            sort = choose("排序", [("按端口", "port"), ("按有效期", "ttl"), ("按剩余流量", "left")]) or sort
+        elif value == "f":
+            selected = choose("筛选", [("全部", "all"), ("七天内到期", "soon"), ("配额耗尽", "quota"),
+                                     ("异常", "broken")]) or selected
+        elif value == "r":
+            _, nodes = views["snapshot"](api)
+        elif value == "d":
+            for name, args, present in (("hy2", ("hy2_audit.sh",), api.MAIN.is_file()),
+                                        ("socks5", ("socks5", "audit"), api.installed("socks5"))):
+                if present:
+                    result = api.run(*args, check=False)
+                    if result.returncode:
+                        print(f"{name} 原版审计发现异常或检查未完成（退出码 {result.returncode}）。")
+            input("按回车返回节点总览。")
+        else:
+            try:
+                node = find_port(api, value, rows=node_rows(api, records=nodes))
+            except api.Failure as error:
+                print(f"未完成：{error}")
+                continue
+            if node:
+                manage_node(api, node)
+                _, nodes = views["snapshot"](api)
+
+
+def delete_hy2(api, node):
+    with node_lock():
+        DATA["check_hy2_identity"](api, node)
+        api.run("hy2_cleanup_one.sh", node["id"], env={"FORCE": "1", "HY2_TEMP_LOCK_HELD": "1"})
+
+
+def node_batches(api, views):
+    submenu(api, "批量操作与待清理节点", [("查看并重试待清理节点", "retry"),
+                                      ("清空全部 HY2 临时节点", "hy2"),
+                                      ("清空全部 SOCKS5 节点", "socks5")],
+            lambda action: node_batch_action(api, views, action))
+
+
+def node_batch_action(api, views, action):
+    rows = node_rows(api)
+    if action == "retry":
+        _, nodes = views["snapshot"](api, check_wg=False)
+        by_id = {(n["kind"], n["id"]): n for _, n in rows}
+        pending = [by_id[(n["kind"], n["id"])] for n in nodes if n["deleting"] and (n["kind"], n["id"]) in by_id]
+        selection = choose("待清理端口", [(n["port"], n) for n in pending])
+        if not selection or not confirm(f"重试永久清理端口 {selection['port']} 的原节点？"):
             return
+        targets = [selection]
+    else:
+        targets = [n for _, n in rows if n["kind"] == action and not n["main"]]
+        if not targets:
+            print("当前无待删除节点")
+            return
+        print("将永久删除端口："+ "、".join(n["port"] for n in targets))
+        if field("输入 全部 确认永久删除") != "全部":
+            return
+    failed = 0
+    for node in targets:
+        scope = {"JIESHU_EXPECT_INSTANCE": node["instance"]}
         try:
-            choices = sorted({number(value, 1, len(options)) for value in text.split()})
-            api.start([options[n - 1] for n in choices], argparse.Namespace(
-                domain=None, core_version=None, tls=None, email=None, cert=None, key=None, wg_port=None))
-        except operation_errors(api) as error:
-            print(f"未完成：{error}")
+            if node["kind"] == "socks5":
+                if not node["instance"]:
+                    raise api.Failure("无法确认所选节点实例。")
+                ref = node["port"] if node["id"].isdecimal() else node["id"]
+                api.run("socks5", "del", ref, env=scope)
+            else:
+                delete_hy2(api, node)
+        except (api.Failure, OSError, subprocess.SubprocessError) as error:
+            failed += 1
+            print(f"端口 {node['port']} 未删除或待恢复：{error}")
+    print(f"完成 {len(targets)-failed} 个，未完成 {failed} 个。")
+    return False
 
 
-def wg_menu(api):
-    def status():
-        return json.loads(api.run("jieshu-wg", "status", "wg-nat", "--json", capture=True))
+def wg_manage(api, views):
+    interface = "wg-nat"
+    actions = [("查看连接和接入服务器", "status"), ("立即尝试恢复", "reconcile"), ("查看故障日志", "logs"),
+               ("暂停自动恢复", "on"), ("恢复自动维护", "off"), ("查看本机公钥", "pub"),
+               ("握手、防泄漏与出网检查", "health"), ("双端登记", "pair"),
+               ("编辑已有 Peer", "edit"), ("删除 Peer", "delete")]
+    submenu(api, f"WireGuard 管理 · {interface}", actions,
+            lambda action: wg_action(api, views, interface, action))
 
-    def show():
-        state = status()
-        table(("接口", "地址", "状态"), [(state["interface"], state["address"],
-              "维护中" if state["maintenance"] else "运行" if state["live"] else "接口未运行")])
-        VIEWS["render_wg"](state, state["peers"])
 
-    def pair():
-        name = prompt("NAT Peer 名称（须唯一）")
-        mode = prompt("1. NAT 发起  2. VPS 发起", "1")
-        if mode not in ("1", "2"):
-            raise ValueError("请选择连接模式。")
-        flag, label = ("--endpoint", "VPS 公网 IPv4 或域名") if mode == "1" else (
-            "--nat-endpoint", "NAT 外部地址:端口（留空自动识别）")
-        endpoint = prompt(label)
+def wg_action(api, views, interface, action):
+    if action in ("status", "edit", "delete"):
+        snapshot = json.loads(api.run("jieshu-wg", "status", interface, "--json", capture=True))
+        peers = snapshot["peers"]
+        if action == "status":
+            print(f"{interface} · 本机隧道 IP {snapshot['address']}")
+            print(f"接口{'运行中' if snapshot['live'] else '未运行'} · "
+                  f"自动恢复{'已暂停' if snapshot['maintenance'] else '已启用'}")
+            views["render_wg"](snapshot, peers)
+        else:
+            views["render_wg"](snapshot, peers, numbered=True)
+            if peers and (peer := choose_number(peers, prompt="输入 Peer 序号，0 返回: ")):
+                wg_peer_action(api, views, snapshot, peer, action)
+    elif action == "reconcile" and confirm("立即检查并尝试恢复此接口？"):
+        api.run("jieshu-wg", action, interface)
+    elif action == "logs":
+        api.run("journalctl", "--no-pager", "-u", f"jieshu-wg-reconcile@{interface}.service", "-n", "80",
+                "-o", "short-iso", env={"TZ": "Asia/Shanghai"})
+    elif action in ("on", "off"):
+        label = "暂停自动恢复" if action == "on" else "恢复自动维护"
+        if confirm(f"{interface} {label}？"):
+            api.run("jieshu-wg", "maintenance", interface, action)
+            print(f"{interface} 已{label}。")
+    elif action == "pub":
+        print(api.run("wg", "show", interface, "public-key", capture=True))
+    elif action == "health":
+        api.run("hy2-wg", "health", timeout=45)
+    elif action == "pair":
+        name = field("NAT Peer 名称（须唯一）")
+        mode = choose("连接模式", [("NAT 发起", "nat"), ("VPS 发起", "vps")])
+        if mode is None:
+            return
+        flag, label = (("--endpoint", "VPS 公网 IPv4 或域名") if mode == "nat" else
+                       ("--nat-endpoint", "NAT 公网域名或 IPv4:UDP 端口（留空由 NAT 自动检测）"))
+        endpoint = field(label)
         api.run("hy2-wg", "pair", name, *([flag, endpoint] if endpoint else []))
 
-    def gateway():
-        state = status()
-        current = next((peer for peer in state["peers"] if peer["name"] == "gateway"), None)
-        if current is None:
-            raise ValueError("请先登记 WireGuard 网关。")
-        return state, current
 
-    def replace():
-        state, current = gateway()
-        key = prompt("新网关公钥", current["key"])
-        previous = f"{current['host']}:{current['port']}" if current["host"] else "-"
-        endpoint = prompt("新 NAT 地址:端口（被动模式填 -）", previous)
-        if confirm("修改网关后将重新核对 WireGuard 握手与出口"):
-            api.run("hy2-wg", "replace", current["key"], key, state["address"], endpoint)
-
-    def delete():
-        state, current = gateway()
-        VIEWS["render_wg"](state, [current])
-        if confirm("删除当前网关会中断此 VPS 的 WG 出口"):
-            api.run("hy2-wg", "delete", current["key"])
-
-    run_choice(api, "WireGuard 出口管理", [
-        ("查看状态", show),
-        ("双端登记", pair),
-        ("协调 Peer 与接口", lambda: api.run("hy2-wg", "reconcile")),
-        ("出口与握手检查", lambda: api.run("hy2-wg", "health")),
-        ("在线修改网关", replace),
-        ("删除网关", delete),
-    ])
+def wg_peer_action(api, views, snapshot, peer, action):
+    name = "NAT 网关"
+    if action == "delete":
+        print("将删除以下接入服务器")
+        views["render_wg"](snapshot, [peer])
+        if confirm(f"删除 {name}（{peer['allowed']}）？该 VPS 的 WG-NAT 节点将失去出口。"):
+            api.run("hy2-wg", "delete", peer["key"])
+            print(f"已删除 {name}（{peer['allowed']}）。")
+    else:
+        print(f"正在编辑 {name}（{peer['allowed']}）")
+        previous = f"{peer['host']}:{peer['port']}" if peer["host"] else "-"
+        endpoint = field("NAT 域名或 IPv4:UDP 端口，NAT 主动连接填 -", previous)
+        key = field("NAT 公钥（留空保留原值）") or peer["key"]
+        if confirm(f"更新 {name}，保留已分配地址 {snapshot['address']}？"):
+            api.run("hy2-wg", "replace", peer["key"], key, snapshot["address"], endpoint)
 
 
-def socks_audit(api, node):
-    def report(command):
-        days = number(prompt("查询最近多少天", "7"), 1, 90)
-        flags = ()
-        if command == "access-errors":
-            limit = number(prompt("错误明细条数（0 显示全部）", "50"), 0, 10000)
-            flags = ("--limit", limit) if limit else ("--all",)
-        socks_call(api, node, command, days, *flags)
-
-    run_choice(api, "SOCKS5 访问审计", [
-        ("访问概览", partial(report, "access")), ("完整域名排行", partial(report, "access-domains")),
-        ("错误码与明细", partial(report, "access-errors")),
-    ])
-
-
-def whitelist_report(api, p=None):
-    report = api.run("python3", "-I", SOCKS_WHITELIST, "white-list", capture=True)
-    VIEWS["whitelist_view"](report, str(p) if p is not None else None)
-
-
-def whitelist_history(api, node=None):
-    days = number(prompt("查询最近多少天", "90"), 1, 90)
-    selected = (node["port"], node["instance"]) if node is not None else None
-    runpy.run_path(str(SOURCE / "hy2-socks-history.py"))["menu"](api, days, confirm, VIEWS, selected)
-
-
-def socks_whitelist(api, node):
-    p = node["port"]
-
-    def update():
-        v4 = prompt("放行的 IPv4 地址（空格分隔）")
-        v6 = prompt("放行的 IPv6 地址（空格分隔）")
-        if not (v4 or v6):
-            raise ValueError("至少输入一个放行地址。")
-        if confirm(f"设置 SOCKS5 TCP 端口 {p} 的白名单，其他非回环来源将被拦截"):
-            socks_policy(api, node, "python3", "-I", SOCKS_WHITELIST, "white-set",
-                         env={"P": str(p), "IPS4": v4, "IPS6": v6, "PROTO": "tcp"})
-
-    def remove():
-        if confirm(f"解除 SOCKS5 TCP 端口 {p} 此实例的白名单"):
-            socks_policy(api, node, "python3", "-I", SOCKS_WHITELIST, "white-del", env={"P": str(p)})
-
-    run_choice(api, f"端口 {p} · SOCKS5 白名单", [
-        ("查看白名单及开机恢复状态", partial(whitelist_report, api, p)),
-        ("添加或替换此实例的 TCP 白名单", update), ("解除此实例的白名单", remove),
-        ("从此实例的成功访问历史创建", partial(whitelist_history, api, node)),
-    ])
-
-
-def socks_actions(api, node):
-    p = node["port"]
-    execute = partial(socks_call, api, node)
-
-    def change(label, command, *args):
-        if confirm(f"{label} · SOCKS5 端口 {p}"):
-            execute(command, *args)
-
-    def renew_account():
-        unit = choose("续期单位", [("分钟", 60), ("小时", 3600), ("天", 86400)])
-        if unit:
-            duration = number(prompt("增加有效期"), 1, 2147483647 // unit) * unit
-            change("从原到期时间延长", "renew", duration, "--confirm")
-
-    return [
-        ("查看节点详情", partial(node_details, node)),
-        ("查看连接链接", partial(execute, "link")),
-        ("查看节点日志", lambda: api.run("journalctl", "--no-pager", "-n", "40", "-u", node["unit"])),
-        ("配额详情", partial(execute, "quota")),
-        ("查看来源 IP 占位", partial(execute, "ip-show")),
-        ("设置总配额并清零本期用量", lambda: change("设定配额并清零", "pq-set", prompt("总配额 GiB"), "--confirm-reset")),
-        ("取消配额", partial(change, "取消配额", "pq-del")),
-        ("设置来源 IP 限制", lambda: change("设置 IP 限制", "ip-set", prompt("IP 数量上限"), prompt("占位秒数", "120"))),
-        ("取消来源 IP 限制", partial(change, "取消 IP 限制", "ip-del")),
-        ("调整本期剩余配额", lambda: change("调整本期余额", "pq-remaining", prompt("本期剩余 GiB"), "--confirm-reset")),
-        ("仅清零本期已用流量", partial(change, "清零本期已用流量", "pq-clear", "--confirm-reset")),
-        ("续期", renew_account),
-        ("永久删除节点", lambda: delete_node(api, node) if confirm(f"永久删除端口 {p} 的节点") else None),
-        ("每日流量查询", partial(node_traffic, api, "socks5-traffic", p)),
-        ("访问审计", partial(socks_audit, api, node)),
-        ("TCP 白名单", partial(socks_whitelist, api, node)),
-    ]
-
-
-def create_socks(api):
-    seconds = number(prompt("有效期（小时）", "24"), 1, 596523) * 3600
-    quota = prompt("流量配额 GiB（留空不限）")
-    limit = number(prompt("来源 IP 数量上限", "0"), 0, 65535)
-    sticky = number(prompt("IP 占位时间（秒）", "120"), 1, 2147483647)
-    optional = []
-    for option, label in (("--port", "固定本机端口"), ("--public-port", "公网映射端口")):
-        value = prompt(f"{label}（留空用默认值）")
-        if value:
-            optional.extend((option, port(value)))
-    identifier = prompt("账号 ID（留空自动分配）")
-    if identifier:
-        optional.extend(("--id", identifier))
-    if quota:
-        optional.extend(("--quota-gib", quota))
-    api.run("socks5", "add", "--seconds", seconds, "--ip-limit", limit, "--sticky", sticky, *optional)
-
-
-def create_menu(api):
-    actions = []
-    if api.MAIN.is_file():
-        actions.append(("创建 HY2 节点或使用模板", partial(create, api)))
-    if available(api, "socks5"):
-        actions.append(("创建 SOCKS5 节点", partial(create_socks, api)))
-    run_choice(api, "创建节点与模板", actions)
-
-
-def select_port(api, handler):
-    value = prompt("本机或公网端口，0 返回", "0")
-    if value != "0":
-        port(value)
-        node = find(snapshot(api), value)
-        if node is not None:
-            handler(api, node)
-
-
-def traffic(api):
-    def by_node(inner_api, node):
-        if node["kind"] == "socks5":
-            node_traffic(inner_api, "socks5-traffic", node["port"])
-        elif available(inner_api, "traffic"):
-            node_traffic(inner_api, "hy2_traffic", "main" if node["tag"] == "hy2" else node["port"])
-        else:
-            print("未安装 HY2 每日流量组件。")
-
-    actions = [("按端口查询每日流量", partial(select_port, api, by_node))]
-    if api.MAIN.is_file() and available(api, "traffic"):
-        actions.append(("HY2 今日流量", lambda: api.run("hy2_traffic")))
-    if available(api, "socks5"):
-        actions.append(("SOCKS5 今日流量", lambda: api.run("socks5-traffic")))
-    run_choice(api, "今日及最近 30 天流量", actions)
-
-
-def access_menu(api):
-    def by_node(inner_api, node):
-        if node["kind"] == "socks5":
-            socks_whitelist(inner_api, node)
-        elif available(inner_api, "guard"):
-            protection(inner_api, node)
-        else:
-            print("未安装 HY2 访问限制组件。")
-
-    actions = [("按端口管理访问限制", partial(select_port, api, by_node))]
-    if available(api, "guard"):
-        actions.append(("查看 HY2 UDP 黑白名单与封禁", partial(hy2_access_table, api)))
-    if available(api, "socks5"):
-        actions.extend([
-            ("查看 SOCKS5 白名单", partial(whitelist_report, api)),
-            ("从 SOCKS5 成功访问历史创建白名单", partial(whitelist_history, api)),
-        ])
-    run_choice(api, "黑白名单与端口封禁", actions)
-
-
-def limit_menu(api):
-    run_choice(api, "端口限速", [
-        ("查看全部限速", partial(VIEWS["limit_view"], api)),
-        ("核查全部限速的内核规则", partial(VIEWS["limit_view"], api, audit=True)),
-        ("按端口管理", partial(select_port, api, port_limit)),
-        ("全部端口限速历史", partial(limit_history, api)),
-        ("为 WG-NAT 临时节点批量设置自动降档", partial(batch_limit, api)),
-    ])
+def subscriptions(api):
+    _, nodes = VIEWS["snapshot"](api)
+    links = []
+    for node in nodes:
+        if (node["kind"] != "hy2" or node["status"] != "运行中" or node["guard"] != "正常" or
+                node["left"] == 0 or "已封禁" in node["firewall"] or
+                (node["label"] == "WG-NAT" and node["wg"] != "正常")):
+            continue
+        path = MAIN_LINK if node["main"] else node["path"].with_suffix(".url")
+        if path.is_file():
+            links.extend(line for line in path.read_text(encoding="utf-8").splitlines()
+                         if line.startswith(("hy2://", "hysteria2://")))
+    body = "\n".join(links)
+    api.atomic(ACTIVE_SUBSCRIPTION, base64.b64encode(body.encode()) + b"\n")
+    return body
 
 
 def core_tls(api):
-    def certificate():
-        path = fields(api.MAIN)["TLS_CERT"]
-        api.run("openssl", "x509", "-in", path, "-noout", "-subject", "-issuer", "-dates")
+    submenu(api, "Hysteria 核心与 TLS", [
+        ("查看核心版本", "version"), ("查看 TLS 证书期限", "certificate"), ("明确更新核心", "update"),
+    ], lambda action: core_action(api, action))
 
-    run_choice(api, "Hysteria 核心与 TLS", [
-        ("查看核心版本", lambda: api.run("hysteria", "version")),
-        ("查看 TLS 证书期限", certificate),
-        ("明确更新核心", lambda: api.main(["core", prompt("目标核心版本", "latest")])
-         if confirm("更新 Hysteria 核心并重启受管 Hysteria 服务") else None),
-    ])
+
+def core_action(api, action):
+    if action == "version":
+        api.run("hysteria", "version")
+    elif action == "certificate":
+        api.run("openssl", "x509", "-in", fields(api.MAIN)["TLS_CERT"], "-noout", "-subject", "-issuer", "-dates")
+    elif confirm("更新 Hysteria 核心并重启受管 Hysteria 服务？"):
+        api.main(["core", field("目标核心版本", "latest")])
 
 
 def menu(api):
+    views = VIEWS
     while True:
-        actions = []
-        hy2 = api.MAIN.is_file()
-        socks = available(api, "socks5")
-        if hy2 or socks:
-            actions.extend([
-                ("全部节点", partial(overview, api)),
-                ("按端口管理节点", partial(select_port, api, node_menu)),
-                ("创建节点与模板", partial(create_menu, api)),
-                ("所有节点流量重置时间", partial(resets, api)),
-                ("批量操作与待清理节点", partial(pending_nodes, api)),
-            ])
-        if hy2:
-            actions.extend([
-                ("导出有效 HY2 订阅", partial(subscriptions, api)),
-                ("一键故障诊断", lambda: api.run("hy2_doctor.sh")),
-                ("Hysteria 核心版本与 TLS", partial(core_tls, api)),
-            ])
-        if (hy2 and available(api, "traffic")) or socks:
-            actions.append(("今日及最近 30 天流量", partial(traffic, api)))
-        if available(api, "guard") or socks:
-            actions.append(("黑白名单与端口封禁", partial(access_menu, api)))
-        if available(api, "portbw"):
-            actions.append(("端口限速", partial(limit_menu, api)))
-        if available(api, "wg"):
-            actions.append(("WG 出口管理", partial(wg_menu, api)))
-        actions.extend([
-            ("安装或补装组件", partial(setup, api)),
-            ("状态与安装结果", api.status),
-            ("安全更新", lambda: api.main(["update"])),
-        ])
-        if api.PENDING.exists():
-            actions.append(("续办安装或更新", api.resume))
         try:
-            action = choose("hy2jieshu 管理", actions, by_port=partial(manage_port, api) if hy2 or socks else None)
+            options = []
+            if api.MAIN.is_file() or api.installed("socks5"):
+                options.extend([("全部节点", "overview"), ("按端口找节点", "manage"),
+                                ("创建节点与模板", "create"), ("查询所有节点流量重置时间", "reset-time")])
+            if api.MAIN.is_file():
+                options.append(("导出有效 HY2 订阅", "export"))
+            if api.installed("traffic") or api.installed("socks5"):
+                options.append(("查看今日流量", "traffic"))
+            if api.installed("guard") or api.installed("socks5"):
+                options.append(("黑白名单与端口封禁", "firewall"))
+            if api.installed("portbw"):
+                options.append(("端口限速", "limit"))
+            options.append(("一键故障诊断", "doctor"))
+            if api.MAIN.is_file() or api.installed("socks5"):
+                options.append(("批量操作与待清理节点", "batch"))
+            if api.installed("wg"):
+                options.append(("WG 出口管理", "wg"))
+            options.extend([("安装或补装组件", "install"), ("状态与安装结果", "status"), ("安全更新", "update")])
+            if api.MAIN.is_file():
+                options.append(("Hysteria 核心与 TLS", "core-tls"))
+            if api.PENDING.exists():
+                options.extend([("续办安装或更新", "resume"), ("取消未完成计划", "cancel")])
+            action = choose("hy2jieshu 中文管理（也可直接输入端口）", options, port_entry=True)
             if action is None:
                 return
-            action()
-        except operation_errors(api) as error:
+            if action == "install":
+                installation(api)
+            elif action == "status":
+                api.status(views["render_table"])
+            elif action == "update":
+                api.main(["update", "--review-plan"])
+            elif action == "resume":
+                api.resume()
+            elif action == "cancel":
+                with api.deployment_lock():
+                    if api.read(api.PENDING).get("working"):
+                        raise api.Failure("当前组件尚未完成，请先续办。")
+                    if confirm("取消计划？已安装的组件和已登记的 Peer 会保留。"):
+                        api.PENDING.unlink(missing_ok=True)
+            elif action == "create":
+                create_node(api)
+            elif action == "manage":
+                while (value := field("本机或公网映射端口（0 或留空返回）")) not in ("", "0"):
+                    try:
+                        manage_node(api, find_port(api, value))
+                    except api.Failure as error:
+                        print(f"未完成：{error}")
+            elif isinstance(action, tuple) and action[0] == "port":
+                manage_node(api, find_port(api, action[1]))
+            elif action == "overview":
+                overview(api, views)
+            elif action == "reset-time":
+                rows = [("按端口", "port"), ("按最近重置时间", "reset"), ("只看指定端口", "selected")]
+                submenu(api, "重置时间查询", rows, lambda sort: views["reset_view"](
+                    api, sort, lambda: integer(api, "本机端口", 1, 65535, optional=True)))
+            elif action == "doctor":
+                views["diagnose"](api)
+            elif action == "batch":
+                node_batches(api, views)
+            elif action == "export":
+                subscription = subscriptions(api)
+                print(f"订阅已保存至 {ACTIVE_SUBSCRIPTION}")
+                if confirm("在当前终端显示订阅及连接凭据？"):
+                    print(subscription or "当前没有有效节点。")
+            elif action == "traffic":
+                if api.installed("traffic"):
+                    api.run("hy2_traffic")
+                if api.installed("socks5"):
+                    api.run("socks5-traffic")
+            elif action == "firewall":
+                firewall(api)
+            elif action == "limit":
+                limiter(api)
+            elif action == "wg":
+                wg_manage(api, views)
+            elif action == "core-tls":
+                core_tls(api)
+        except (api.Failure, ValueError, OSError, subprocess.SubprocessError) as error:
             print(f"未完成：{error}")

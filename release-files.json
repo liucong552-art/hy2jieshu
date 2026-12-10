@@ -2,6 +2,8 @@
   "files": [
     "hy2-abuse.py",
     "hy2-guard.py",
+    "hy2-menu-admin.sh",
+    "hy2-menu-data.py",
     "hy2-menu-views.py",
     "hy2-menu.py",
     "hy2-socks-history.py",

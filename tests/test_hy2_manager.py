@@ -73,16 +73,12 @@ class DeploymentTest(unittest.TestCase):
         main.write_text("hy2://main.example\n")
         temp = root / "test.url"
         temp.write_text("hysteria2://temp.example\n")
-        nodes = [
-            dict(tag="hy2", listening="yes", quota="未启用", access="", landing="local"),
-            dict(tag="temp", listening="yes", quota="正常", access="", landing="local",
-                 path=temp.with_suffix(".env"), meta={"EXPIRE_EPOCH": "9999999999"}),
-            dict(tag="exhausted", listening="yes", quota="用尽", access="", landing="local",
-                 path=root / "not-read.env"),
-        ]
+        good = dict(kind="hy2", status="运行中", guard="正常", left=None, firewall="无", label="HY2", wg=None)
+        nodes = [dict(good, main=True), dict(good, main=False, path=temp.with_suffix(".env")),
+                 dict(good, main=False, path=root / "not-read.env", left=0)]
         output = root / "subscription.txt"
         with patch.object(menu, "MAIN_LINK", main), patch.object(menu, "ACTIVE_SUBSCRIPTION", output), \
-                patch.object(menu, "snapshot", return_value=nodes), redirect_stdout(StringIO()):
+                patch.dict(menu.VIEWS, {"snapshot": lambda _: (0, nodes)}), redirect_stdout(StringIO()):
             menu.subscriptions(manager)
         self.assertEqual(base64.b64decode(output.read_bytes()),
                          b"hy2://main.example\nhysteria2://temp.example")
