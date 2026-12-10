@@ -4195,7 +4195,26 @@ source /usr/local/lib/hy2/iplimit-lib.sh
 
 FILTER_TAG=""
 AUDIT_FORMAT=table
-if [[ "${1:-}" == --tsv ]]; then
+if [[ "${1:-}" == --occupancy ]]; then
+  PORT="${2:-}"
+  [[ "$PORT" =~ ^[0-9]{1,5}$ ]] && (( 10#$PORT >= 1 && 10#$PORT <= 65535 )) \
+    || hy2_die "用法：hy2_audit.sh --occupancy PORT"
+  hy2_il_lock
+  case "$(hy2_il_state_unlocked "$PORT")" in
+    none) printf '未启用来源 IP 限制\n' ;;
+    active)
+      occupied="$(hy2_il_active_ips "$PORT")" || hy2_die "来源 IP 占位查询失败"
+      sticky="$(hy2_meta_get "$(hy2_iplimit_meta_file "$PORT")" IP_STICKY_SECONDS)"
+      if [[ -n "$occupied" ]]; then
+        printf '占位 IP：%s\n占位时长：%ss\n' "$occupied" "$sticky"
+      else
+        printf '已启用，当前无占位（%ss）\n' "$sticky"
+      fi
+      ;;
+    *) hy2_die "来源 IP 防护异常" ;;
+  esac
+  exit 0
+elif [[ "${1:-}" == --tsv ]]; then
   AUDIT_FORMAT=tsv
   shift
 fi

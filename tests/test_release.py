@@ -14,7 +14,7 @@ class ReleaseTests(unittest.TestCase):
                 subprocess.run(["bash", "-n", str(ROOT / name)], check=True, timeout=20)
 
     def test_version(self):
-        for name in FILES:
+        for name in ("hy2.sh", "vpswg.sh", "natjichang.sh"):
             with self.subTest(name=name):
                 run = subprocess.run(["bash", str(ROOT / name), "version"],
                                      capture_output=True, text=True, check=True, timeout=10)

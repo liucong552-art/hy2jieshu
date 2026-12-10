@@ -43,7 +43,7 @@ class GuardTest(unittest.TestCase):
         self.assertIn("add table inet hy2_manual_guard", new)
         self.assertIn("hook input priority -20", new)
         self.assertIn("hook prerouting priority -150", new)
-        self.assertIn("iifname != \"lo\" meta l4proto { tcp, udp } th dport 40020", new)
+        self.assertIn("iifname != \"lo\" udp dport 40020", new)
         self.assertIn("ip saddr 198.51.100.0/24", new)
         self.assertIn("ip6 saddr 2001:db8::/32", new)
         self.assertIn("flush chain inet hy2_manual_guard input", old)

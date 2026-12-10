@@ -123,7 +123,9 @@ class DailyTest(unittest.TestCase):
             tag = "hy2-temp-test"
             backend = FakeNft()
             state = tr.collect(root, backend, now)
-            name = f"t_{state['users'][tag]['key']}_u"
+            counter = re.compile(r"add counter inet hy2_daily_traffic (t_"
+                                 + state["users"][tag]["key"] + r"_[a-f0-9]{16}_u)")
+            name = next(match[1] for line in backend.commands if (match := counter.fullmatch(line)))
             backend.value = [{"counter": {"name": name, "bytes": 160}}]
             first = tr.collect(root, backend, now)
             self.assertEqual(first["users"][tag]["days"]["2026-11-04"]["upload"], 160)

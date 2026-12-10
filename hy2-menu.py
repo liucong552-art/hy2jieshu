@@ -1,5 +1,6 @@
 """Chinese terminal menu for the HY2 VPS and its installed components."""
 import argparse
+import base64
 from contextlib import contextmanager
 import fcntl
 from functools import partial
@@ -161,12 +162,21 @@ def find(nodes, selected):
 
 
 def subscriptions(api):
-    api.run("hy2_temp_sub.sh")
-    for path in (Path("/root/hy2_main_url.txt"), Path("/root/hy2_temp_subscription.txt")):
-        if path == Path("/root/hy2_main_url.txt") and not api.is_active("hy2.service"):
+    links = []
+    for node in snapshot(api):
+        if (node["listening"] != "yes" or node["quota"] in {"用尽", "防护异常"} or "暂停" in node["access"]
+                or (node["landing"] == "nat" and node["wg"] != "健康")
+                or (node["tag"] != "hy2" and int(node["meta"]["EXPIRE_EPOCH"]) <= time.time())):
             continue
+        path = Path("/root/hy2_main_url.txt") if node["tag"] == "hy2" else node["path"].with_suffix(".url")
         if path.is_file():
-            print(path.read_text(encoding="utf-8").rstrip())
+            links.extend(line for line in path.read_text(encoding="utf-8").splitlines()
+                         if line.startswith("hysteria2://"))
+    body = "\n".join(links)
+    output = Path("/root/hy2_active_subscription_base64.txt")
+    api.atomic(output, base64.b64encode(body.encode()) + b"\n")
+    print(body or "当前没有有效节点。")
+    print(f"Base64 订阅文件 {output}")
 
 
 def resets(api):
@@ -372,6 +382,7 @@ def node_menu(api, node):
     actions = [
         ("查看节点日志", lambda: api.run("journalctl", "--no-pager", "-n", "40", "-u", node["unit"])),
         ("配额详情", lambda: api.run("pq_audit.sh", p)),
+        ("查看来源 IP 占位", lambda: api.run("hy2_audit.sh", "--occupancy", p)),
         ("重设总配额并清零本期用量", lambda: api.run("pq_add.sh", p, prompt("总配额 GiB"))
          if confirm(f"清零端口 {p} 的本期累计用量") else None),
     ]
