@@ -30,10 +30,10 @@ class KeepCycleTest(unittest.TestCase):
     def test_origin_schedule_and_zero_usage(self):
         s = HELPER.read_text(encoding="utf-8")
         for required in (
-            'DURATION > 2592000',
-            'NEXT=$(( START + ((NOW - START) / INTERVAL + 1) * INTERVAL ))',
-            'NEXT=$(( NEXT + ((NOW - NEXT) / INTERVAL + 1) * INTERVAL ))',
-            'hy2_pq_write_meta "$PORT" "$BYTES" 0 "$BYTES"',
+            'TOTAL="$ORIGINAL"',
+            'USED=$((ORIGINAL - BYTES))',
+            'hy2_pq_write_meta "$PORT" "$TOTAL" "$USED" "$BYTES"',
+            '"$NEXT" "$INTERVAL" "$Q_CREATED" "$RESET_EPOCH"',
             'hy2_pq_rebuild_port "$PORT" "$BYTES"',
             'REBUILD_PENDING 0',
         ):
@@ -52,17 +52,11 @@ class KeepCycleTest(unittest.TestCase):
         self.assertNotIn('systemctl stop wg', s)
         self.assertNotIn('source "$TEMP_META"', s)
 
-    def test_schedule_arithmetic_expected(self):
-        # A long-lived node should keep its original 30d anchor.
-        start = 1700000000
-        interval = 2592000
-        now = start + 75 * 86400
-        recovered_next = start + ((now - start) // interval + 1) * interval
-        self.assertEqual(recovered_next, start + 90 * 86400)
-        # An overdue saved next date must catch up without shifting the anchor.
-        old_next = start + 30 * 86400
-        advanced = old_next + ((now - old_next) // interval + 1) * interval
-        self.assertEqual(advanced, recovered_next)
+    def test_existing_reset_anchor_is_not_recomputed(self):
+        source = HELPER.read_text(encoding="utf-8")
+        self.assertEqual(source.count('NEXT="'), 1)
+        self.assertEqual(source.count('INTERVAL="'), 1)
+        self.assertIn('NEXT < EXPIRE', source)
 
 
 if __name__ == "__main__":

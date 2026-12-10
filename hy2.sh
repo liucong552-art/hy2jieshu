@@ -1027,6 +1027,32 @@ hy2_main_cert_paths() {
   printf '%s\n%s\n' "/etc/hysteria/certs/${domain}/fullchain.pem" "/etc/hysteria/certs/${domain}/privkey.pem"
 }
 
+hy2_drop_owned_portbw() {
+  local port="$1" owner="$2" match
+  local state="${3:-/var/lib/portbw-tbf/policies.json}"
+  local cli="${4:-/usr/local/sbin/portbw}"
+  [[ "$owner" =~ ^[a-f0-9]{32}$ && -e "$state" ]] || return 0
+  match="$(python3 -c '
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as stream:
+    state = json.load(stream)
+if state.get("version") != 1:
+    sys.exit("未知限速策略版本")
+print(state["ports"].get(sys.argv[2], {}).get("owner") == sys.argv[3])
+' "$state" "$port" "$owner")" || return 1
+  [[ "$match" == True ]] || return 0
+  [[ -x "$cli" ]] && "$cli" delete-owned "$port" "$owner"
+}
+
+hy2_tls_valid() {
+  local cert="$1" key="$2" domain="$3" cert_pk key_pk
+  [[ -s "$cert" && -s "$key" ]] || return 1
+  openssl verify -partial_chain -trusted "$cert" -verify_hostname "$domain" "$cert" >/dev/null 2>&1 || return 1
+  cert_pk="$(openssl x509 -in "$cert" -pubkey -noout)" || return 1
+  key_pk="$(openssl pkey -in "$key" -passin pass: -pubout)" || return 1
+  [[ -n "$cert_pk" && "$cert_pk" == "$key_pk" ]]
+}
+
 hy2_build_url() {
   local auth="$1" domain="$2" port="$3" node_name="$4" enable_obfs="${5:-0}" obfs_pass="${6:-}" sni="${7:-$domain}"
   local auth_q sni_q node_q obfs_q url url_host
@@ -1890,6 +1916,9 @@ hy2_pq_reset_due_one() {
     return 0
   fi
   (( now >= next_reset_epoch )) || return 0
+  if [[ "$expire_epoch" =~ ^[0-9]+$ ]] && (( expire_epoch > 0 && next_reset_epoch >= expire_epoch )); then
+    return 0
+  fi
 
   while (( next_reset_epoch <= now )); do
     next_reset_epoch=$((next_reset_epoch + interval_seconds))
@@ -2240,8 +2269,8 @@ import sys
 version = int(sys.argv[1])
 try:
     obj = json.load(sys.stdin)
-except Exception:
-    raise SystemExit(0)
+except (ValueError, TypeError):
+    raise SystemExit(1)
 values = []
 def walk(x):
     if isinstance(x, dict):
@@ -2264,7 +2293,7 @@ print(" ".join(dict.fromkeys(values)))
 
 hy2_il_active_count() {
   local port="$1" ips
-  ips="$(hy2_il_active_ips "$port" || true)"
+  ips="$(hy2_il_active_ips "$port")" || return 1
   if [[ -z "$ips" ]]; then
     printf '0\n'
   else
@@ -3123,7 +3152,11 @@ main() {
   fi
   begin_transaction
 
-  : "${ACME_EMAIL:?缺少 ACME_EMAIL}"
+  : "${HY2_TLS_MODE:=acme}"
+  case "$HY2_TLS_MODE" in
+    acme|existing) ;;
+    *) hy2_die "HY2_TLS_MODE 必须是 acme 或 existing" ;;
+  esac
   : "${MASQ_URL:?缺少 MASQ_URL}"
   : "${HY_DOMAIN:?缺少 HY_DOMAIN}"
   : "${HY_LISTEN:=0.0.0.0:443}"
@@ -3156,8 +3189,11 @@ main() {
   [[ "$REMOTE_SCRIPT_POLICY" == "warn" || "$REMOTE_SCRIPT_POLICY" == "require" ]] \
     || hy2_die "REMOTE_SCRIPT_POLICY 只能是 warn 或 require"
 
-  mapfile -t public_ipv4s < <(hy2_get_public_ipv4_candidates)
-  hy2_require_domain_points_here "$HY_DOMAIN" 4 "${public_ipv4s[@]}"
+  if [[ "$HY2_TLS_MODE" == acme ]]; then
+    : "${ACME_EMAIL:?缺少 ACME_EMAIL}"
+    mapfile -t public_ipv4s < <(hy2_get_public_ipv4_candidates)
+    hy2_require_domain_points_here "$HY_DOMAIN" 4 "${public_ipv4s[@]}"
+  fi
 
   enable_bbr
 
@@ -3166,18 +3202,21 @@ main() {
   install_hysteria
   local hy_bin runtime_version
   hy_bin="$(command -v hysteria)"
-  runtime_version="$(timeout 10 "$hy_bin" version 2>/dev/null | head -n1 | tr -d '\r' || true)"
+  runtime_version="$(timeout 10 "$hy_bin" version 2>/dev/null | sed -n 's/^[[:space:]]*Version:[[:space:]]*//p' | tr -d '\r' || true)"
 
   echo
-  echo "=== 3. 申请 / 续期正式证书（ZeroSSL + acme.sh standalone） ==="
-  ensure_acmesh_zerossl
-  issue_or_renew_cert_zerossl "$HY_DOMAIN"
+  echo "=== 3. 校验 TLS 证书 ==="
 
   local crt key main_port password_tmp
   mapfile -t certs < <(hy2_main_cert_paths "$HY_DOMAIN")
   crt="${certs[0]}"
   key="${certs[1]}"
-  [[ -s "$crt" && -s "$key" ]] || hy2_die "证书文件不存在：$crt / $key"
+  if ! hy2_tls_valid "$crt" "$key" "$HY_DOMAIN"; then
+    [[ "$HY2_TLS_MODE" == acme ]] || hy2_die "已提供的 TLS 证书无效：$crt"
+    ensure_acmesh_zerossl
+    issue_or_renew_cert_zerossl "$HY_DOMAIN"
+    hy2_tls_valid "$crt" "$key" "$HY_DOMAIN" || hy2_die "签发后的 TLS 证书无效：$crt"
+  fi
 
   if [[ ! -s "$HY2_MAIN_PASSWORD_FILE" || "$ROTATE_CREDENTIALS" == "1" ]]; then
     password_tmp="$(mktemp "${HY2_MAIN_PASSWORD_FILE}.tmp.XXXXXX")"
@@ -3240,10 +3279,12 @@ main() {
 
   echo
   echo "================== 主节点信息 =================="
-  cat /root/hy2_main_url.txt
-  echo
-  echo "Base64 订阅："
-  cat /root/hy2_main_subscription_base64.txt
+  if [[ "${HY2_SHOW_LINKS:-1}" == 1 ]]; then
+    cat /root/hy2_main_url.txt
+    echo
+    echo "Base64 订阅："
+    cat /root/hy2_main_subscription_base64.txt
+  fi
   echo
   echo "保存位置："
   echo "  /root/hy2_main_url.txt"
@@ -3280,6 +3321,10 @@ TEMP_META="$(hy2_temp_meta_by_port "$PORT")"
 TEMP_TAG=""
 if [[ -n "$TEMP_META" ]]; then
   TEMP_TAG="$(hy2_meta_get "$TEMP_META" TAG)"
+  QUOTA="$(hy2_quota_meta_file "$PORT")"
+  if [[ -f "$QUOTA" ]]; then
+    exec /usr/local/sbin/pq_keepcycle.sh "$PORT" "$GIB"
+  fi
 fi
 
 (
@@ -3314,15 +3359,23 @@ source /usr/local/lib/hy2/quota-lib.sh
 [[ "$(id -u)" -eq 0 ]] || hy2_die "需要 root"
 PORT="${1:-}"
 GIB="${2:-}"
+MODE="${3:-}"
+[[ -z "$MODE" || "$MODE" == --remaining ]] || hy2_die "未知参数：$MODE"
 [[ "$PORT" =~ ^[0-9]{1,5}$ ]] && (( PORT >= 1 && PORT <= 65535 )) \
   || hy2_die "用法: pq_keepcycle.sh <临时端口> <新配额GiB>"
 [[ -n "$GIB" ]] || hy2_die "用法: pq_keepcycle.sh <临时端口> <新配额GiB>"
-BYTES="$(hy2_parse_gib_to_bytes "$GIB")" || hy2_die "新配额必须为正 GiB"
-[[ "$BYTES" =~ ^[0-9]+$ ]] && (( BYTES > 0 )) || hy2_die "非法配额"
+if [[ "$MODE" == --remaining && "$GIB" == 0 ]]; then
+  BYTES=0
+else
+  BYTES="$(hy2_parse_gib_to_bytes "$GIB")" || hy2_die "请输入有效的 GiB 数值"
+  [[ "$BYTES" =~ ^[0-9]+$ ]] && (( BYTES > 0 )) || hy2_die "非法配额"
+fi
 
 hy2_ensure_runtime_dirs
-hy2_acquire_lock_fd 7 "${HY2_LOCK_DIR}/temp.lock" 120 "temp 锁繁忙"
-export HY2_TEMP_LOCK_HELD=1
+if [[ "${HY2_TEMP_LOCK_HELD:-0}" != 1 ]]; then
+  hy2_acquire_lock_fd 7 "${HY2_LOCK_DIR}/temp.lock" 120 "temp 锁繁忙"
+  export HY2_TEMP_LOCK_HELD=1
+fi
 hy2_pq_lock
 
 TEMP_META="$(hy2_temp_meta_by_port "$PORT")"
@@ -3354,17 +3407,18 @@ case "$(hy2_pq_state "$PORT")" in
   active|exhausted) ;;
   *) hy2_die "现有 nft 配额异常，拒绝重设" ;;
 esac
-if (( INTERVAL == 0 && NEXT == 0 )); then
-  if (( DURATION > 2592000 )); then
-    INTERVAL=2592000
-    NEXT=$(( START + ((NOW - START) / INTERVAL + 1) * INTERVAL ))
-  fi
-elif (( INTERVAL > 0 && NEXT > 0 )); then
-  if (( NEXT <= NOW )); then
-    NEXT=$(( NEXT + ((NOW - NEXT) / INTERVAL + 1) * INTERVAL ))
-  fi
-else
+if ! (( (INTERVAL == 0 && NEXT == 0) || (INTERVAL > 0 && NEXT > 0) )); then
   hy2_die "重置周期字段不完整，拒绝修改"
+fi
+TOTAL="$BYTES"
+USED=0
+RESET_EPOCH="$NOW"
+if [[ "$MODE" == --remaining ]]; then
+  (( BYTES <= ORIGINAL )) || hy2_die "余额不得超过周期总配额"
+  TOTAL="$ORIGINAL"
+  USED=$((ORIGINAL - BYTES))
+  RESET_EPOCH="$(hy2_meta_get "$Q" LAST_RESET_EPOCH || true)"
+  [[ "$RESET_EPOCH" =~ ^[0-9]+$ ]] || hy2_die "上次重置时间无效"
 fi
 BACKUP="$(mktemp -d "/root/pq-keepcycle-${PORT}-XXXXXXXX")"
 chmod 700 "$BACKUP"
@@ -3373,18 +3427,20 @@ cp -p -- "$TEMP_META" "$BACKUP/node.env"
 echo "原配额和节点数据备份：${BACKUP}"
 (
   trap '' INT TERM HUP
-  hy2_pq_write_meta "$PORT" "$BYTES" 0 "$BYTES" temp "$TAG" "$DURATION" "$EXPIRE" \
-    "$NEXT" "$INTERVAL" "$Q_CREATED" "$NOW" "$NOW" 1
+  hy2_pq_write_meta "$PORT" "$TOTAL" "$USED" "$BYTES" temp "$TAG" "$DURATION" "$EXPIRE" \
+    "$NEXT" "$INTERVAL" "$Q_CREATED" "$RESET_EPOCH" "$NOW" 1
   hy2_pq_rebuild_port "$PORT" "$BYTES"
-  hy2_meta_upsert "$TEMP_META" PQ_LIMIT_BYTES "$BYTES"
-  hy2_meta_upsert "$TEMP_META" PQ_GIB "$GIB"
+  if [[ "$MODE" != --remaining ]]; then
+    hy2_meta_upsert "$TEMP_META" PQ_LIMIT_BYTES "$TOTAL"
+    hy2_meta_upsert "$TEMP_META" PQ_GIB "$GIB"
+  fi
   hy2_meta_upsert "$Q" REBUILD_PENDING 0
 ) || hy2_die "重设失败；保留备份和待重建标记，请检查 doctor/pq_audit.sh"
-echo "✅ 端口 ${PORT} 重设为 $(hy2_human_bytes "$BYTES")，已用流量清零"
-if (( INTERVAL > 0 )); then
+echo "✅ 端口 ${PORT} 总配额 $(hy2_human_bytes "$TOTAL")，本期剩余 $(hy2_human_bytes "$BYTES")"
+if (( INTERVAL > 0 && NEXT < EXPIRE )); then
   TZ=Asia/Shanghai date -d "@$NEXT" "+下次自动重置（北京时间）：%F %T"
 else
-  echo "此节点无周期，保持无周期"
+  echo "到期前无自动重置"
 fi
 EOF
   chmod 755 "${HY2_SBIN_DIR}/pq_keepcycle.sh"
@@ -3531,13 +3587,16 @@ for meta in "$HY2_QUOTA_STATE_DIR"/*.env; do
   OWNER_TAG="$(hy2_meta_get "$meta" OWNER_TAG || true)"
   NEXT_RESET_EPOCH="$(hy2_meta_get "$meta" NEXT_RESET_EPOCH || true)"
   RESET_INTERVAL_SECONDS="$(hy2_meta_get "$meta" RESET_INTERVAL_SECONDS || true)"
+  EXPIRE_EPOCH="$(hy2_meta_get "$meta" EXPIRE_EPOCH || true)"
   SNAPSHOT="$(hy2_pq_snapshot "$PORT")"
   IFS='|' read -r STATE ORIGINAL USED LEFT <<<"$SNAPSHOT"
   OWNER="${OWNER_KIND:-manual}"
   if [[ -n "$OWNER_TAG" ]]; then
     OWNER="${OWNER_KIND:-manual}:${OWNER_TAG}"
   fi
-  if [[ "$RESET_INTERVAL_SECONDS" =~ ^[0-9]+$ ]] && (( RESET_INTERVAL_SECONDS > 0 )); then
+  if [[ "$RESET_INTERVAL_SECONDS" =~ ^[0-9]+$ && "$NEXT_RESET_EPOCH" =~ ^[0-9]+$ \
+     && "$EXPIRE_EPOCH" =~ ^[0-9]+$ ]] \
+    && (( RESET_INTERVAL_SECONDS > 0 && NEXT_RESET_EPOCH > 0 && (EXPIRE_EPOCH == 0 || NEXT_RESET_EPOCH < EXPIRE_EPOCH) )); then
     RESET="30d"
     NEXT_RESET_BJ="$(hy2_beijing_time "$NEXT_RESET_EPOCH")"
   else
@@ -3813,9 +3872,6 @@ fi
 # stop until the flock timeout and get this ExecStopPost killed mid-run.
 PORT="$(hy2_temp_port_from_any "$TAG" 2>/dev/null || true)"
 LANDING="$(hy2_meta_get "$META" LANDING 2>/dev/null || true)"
-WG_IF="$(hy2_meta_get "$META" WG_IF 2>/dev/null || true)"
-TABLE_ID="$(hy2_meta_get "$META" TABLE_ID 2>/dev/null || true)"
-OIF_RULE_PRIORITY="$(hy2_meta_get "$META" OIF_RULE_PRIORITY 2>/dev/null || true)"
 
 if [[ "$FORCE" != "1" && -f "$META" ]]; then
   EXPIRE_EPOCH="$(hy2_meta_get "$META" EXPIRE_EPOCH || true)"
@@ -3894,36 +3950,17 @@ if [[ "$PORT" =~ ^[0-9]+$ ]]; then
       exit 1
     fi
   fi
-  # portbw is shared, but a policy on this managed node's port must not be
-  # inherited by its next user. Delete only this saved per-port policy.
-  if [[ -e "/var/lib/portbw/ports/${PORT}.json" || -L "/var/lib/portbw/ports/${PORT}.json" ]]; then
-    if [[ ! -x /usr/local/sbin/portbw ]] \
-      || ! /usr/local/sbin/portbw del "$PORT" >/dev/null; then
-      echo "❌ portbw:${PORT} 清理失败；保留元数据以便重试" >&2
-      exit 1
-    fi
+  # The owner token binds TBF policy to this particular node instance.
+  PORTBW_OWNER="$(hy2_meta_get "$META" PORTBW_OWNER || true)"
+  if ! hy2_drop_owned_portbw "$PORT" "$PORTBW_OWNER" >/dev/null; then
+    echo "❌ portbw:${PORT} 清理失败；保留元数据以便重试" >&2
+    exit 1
   fi
 fi
 
 rm -f "$STOPPOST_BYPASS_FILE"
 rm -f "$CFG" "$META" "$UNIT_FILE" "$URL_FILE"
 rm -f -- "/var/lib/hy2/uninstalled-units/${TAG}.service"
-if [[ "$LANDING" == "nat" && -n "$WG_IF" && "$TABLE_ID" =~ ^[0-9]+$ \
-      && "$OIF_RULE_PRIORITY" =~ ^[0-9]+$ ]]; then
-  KEEP_OIF_RULE=0
-  for other_meta in "$HY2_TEMP_STATE_DIR"/*.env; do
-    [[ -f "$other_meta" ]] || continue
-    [[ "$(hy2_meta_get "$other_meta" LANDING 2>/dev/null || true)" == "nat" ]] || continue
-    [[ "$(hy2_meta_get "$other_meta" WG_IF 2>/dev/null || true)" == "$WG_IF" ]] || continue
-    [[ "$(hy2_meta_get "$other_meta" TABLE_ID 2>/dev/null || true)" == "$TABLE_ID" ]] || continue
-    [[ "$(hy2_meta_get "$other_meta" OIF_RULE_PRIORITY 2>/dev/null || true)" == "$OIF_RULE_PRIORITY" ]] || continue
-    KEEP_OIF_RULE=1
-    break
-  done
-  if (( KEEP_OIF_RULE == 0 )); then
-    while ip -4 rule del priority "$OIF_RULE_PRIORITY" oif "$WG_IF" lookup "$TABLE_ID" >/dev/null 2>&1; do :; done
-  fi
-fi
 systemctl daemon-reload >/dev/null 2>&1 || true
 /usr/local/sbin/hy2_temp_sub.sh >/dev/null 2>&1 || true
 hy2_log gc.log "[cleanup] tag=${TAG} port=${PORT:-unknown} mode=${MODE:-normal} force=${FORCE}"
@@ -4157,6 +4194,30 @@ source /usr/local/lib/hy2/quota-lib.sh
 source /usr/local/lib/hy2/iplimit-lib.sh
 
 FILTER_TAG=""
+AUDIT_FORMAT=table
+if [[ "${1:-}" == --occupancy ]]; then
+  PORT="${2:-}"
+  [[ "$PORT" =~ ^[0-9]{1,5}$ ]] && (( 10#$PORT >= 1 && 10#$PORT <= 65535 )) \
+    || hy2_die "用法：hy2_audit.sh --occupancy PORT"
+  hy2_il_lock
+  case "$(hy2_il_state_unlocked "$PORT")" in
+    none) printf '未启用来源 IP 限制\n' ;;
+    active)
+      occupied="$(hy2_il_active_ips "$PORT")" || hy2_die "来源 IP 占位查询失败"
+      sticky="$(hy2_meta_get "$(hy2_iplimit_meta_file "$PORT")" IP_STICKY_SECONDS)"
+      if [[ -n "$occupied" ]]; then
+        printf '占位 IP：%s\n占位时长：%ss\n' "$occupied" "$sticky"
+      else
+        printf '已启用，当前无占位（%ss）\n' "$sticky"
+      fi
+      ;;
+    *) hy2_die "来源 IP 防护异常" ;;
+  esac
+  exit 0
+elif [[ "${1:-}" == --tsv ]]; then
+  AUDIT_FORMAT=tsv
+  shift
+fi
 if [[ "${1:-}" == "--tag" ]]; then
   FILTER_TAG="${2:-}"
 elif [[ -n "${1:-}" ]]; then
@@ -4193,8 +4254,11 @@ ip_summary() {
   fi
   ip_limit="$(hy2_meta_get "$meta" IP_LIMIT || true)"
   sticky="$(hy2_meta_get "$meta" IP_STICKY_SECONDS || true)"
-  active_count="$(hy2_il_active_count "$port" || true)"
-  printf '%s|%s|%s\n' "${ip_limit:-0}" "${active_count:-0}" "${sticky:-0}"
+  active_count='异常'
+  if [[ "$(hy2_il_state "$port")" == active ]]; then
+    active_count="$(hy2_il_active_count "$port")" || active_count='异常'
+  fi
+  printf '%s|%s|%s\n' "${ip_limit:-0}" "$active_count" "${sticky:-0}"
 }
 
 TMP_ROWS="$(mktemp)"
@@ -4274,7 +4338,11 @@ if [[ -n "$FILTER_TAG" && "$FOUND" -eq 0 ]]; then
   exit 1
 fi
 
-sort -t $'\t' -k3,3n "$TMP_ROWS" | /usr/local/lib/hy2/render_table.py hy2
+if [[ "$AUDIT_FORMAT" == tsv ]]; then
+  sort -t $'\t' -k3,3n "$TMP_ROWS"
+else
+  sort -t $'\t' -k3,3n "$TMP_ROWS" | /usr/local/lib/hy2/render_table.py hy2
+fi
 EOF
   chmod 755 "${HY2_SBIN_DIR}/hy2_audit.sh"
 
@@ -5405,6 +5473,7 @@ PY
 }
 
 main() {
+  local action="${1:-install}"
   case "${1:-install}" in
     version|--version|-V)
       echo "HY2 five-file edition ${HY2_BUNDLE_VERSION} (${HY2_BUNDLE_DATE}), state-schema=${HY2_STATE_SCHEMA}"
@@ -5415,8 +5484,12 @@ main() {
         || die "尚未安装 hy2_doctor.sh；请先运行 bash hy2.sh"
       exec /usr/local/sbin/hy2_doctor.sh "${@:2}"
       ;;
+    refresh)
+      [[ -x /usr/local/sbin/hy2_doctor.sh && -f /usr/local/lib/hy2/common.sh ]] \
+        || die "未检测到受支持的 HY2 安装"
+      ;;
     install|"") ;;
-    *) die "未知命令：${1}（支持 install、doctor、version）" ;;
+    *) die "未知命令：${1}（支持 install、refresh、doctor、version）" ;;
   esac
   check_supported_os
   need_basic_tools
@@ -5437,7 +5510,11 @@ main() {
   install_systemd_units
   install_logrotate_rules
   validate_generated_files
-  enable_units
+  if [[ "$action" == refresh ]]; then
+    systemctl daemon-reload
+  else
+    enable_units
+  fi
   commit_install_transaction
 
   cat <<'DONE'

@@ -5,7 +5,7 @@ import subprocess
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-FILES = ("hy2.sh", "nat.sh", "vpswg.sh", "natjichang.sh")
+FILES = ("hy2jieshu.sh", "hy2.sh", "vpswg.sh", "natjichang.sh")
 
 class ReleaseTests(unittest.TestCase):
     def test_bash_syntax(self):
@@ -14,7 +14,7 @@ class ReleaseTests(unittest.TestCase):
                 subprocess.run(["bash", "-n", str(ROOT / name)], check=True, timeout=20)
 
     def test_version(self):
-        for name in FILES:
+        for name in ("hy2.sh", "vpswg.sh", "natjichang.sh"):
             with self.subTest(name=name):
                 run = subprocess.run(["bash", str(ROOT / name), "version"],
                                      capture_output=True, text=True, check=True, timeout=10)
@@ -44,12 +44,6 @@ class ReleaseTests(unittest.TestCase):
                 i += 1
         self.assertGreaterEqual(found, 10, "Not enough embedded Bash scripts found")
 
-    def test_nat_peer_isolation(self):
-        code = (ROOT / "nat.sh").read_text()
-        for action in ("-A", "-C"):
-            for direction in ('-i "$WG_IF"', '-o "$WG_IF"'):
-                self.assertIn(f'iptables -w 5 {action} "$WG_FWD_CHAIN" {direction} -j DROP', code)
-
     def test_failed_cleanup_preserves_metadata(self):
         code = (ROOT / "hy2.sh").read_text()
         self.assertIn('if ! HY2_PQ_LOCK_HELD=0 hy2_pq_delete_managed_port "$PORT"; then', code)
@@ -63,6 +57,6 @@ class ReleaseTests(unittest.TestCase):
 
     def test_readme_has_server_install_commands(self):
         doc = (ROOT / "README.md").read_text()
-        for name in FILES:
-            self.assertIn(f"/hy2jieshu/main/{name}", doc)
-            self.assertIn(f"bash -n /root/{name}", doc)
+        self.assertIn("/hy2jieshu/main/hy2jieshu.sh", doc)
+        self.assertIn("全新", doc)
+        self.assertNotIn("/hy2jieshu/main/nat.sh", doc)

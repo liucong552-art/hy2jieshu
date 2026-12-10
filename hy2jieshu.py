@@ -1,0 +1,461 @@
+#!/usr/bin/python3 -I
+"""Install and manage a pinned HY2 deployment on a fresh VPS."""
+import argparse
+from contextlib import contextmanager
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import urllib.request
+
+SOURCE = Path(__file__).resolve().parent
+REF = SOURCE.name
+RELEASES = Path("/usr/local/lib/hy2jieshu/releases")
+STATE = Path("/var/lib/hy2jieshu")
+BIN = Path("/usr/local/sbin")
+UNITS = Path("/etc/systemd/system")
+HY2 = Path("/var/lib/hy2")
+DEFAULTS = Path("/etc/default/hy2-main")
+MAIN = HY2 / "main/main.env"
+VERSIONS = STATE / "versions.json"
+PENDING = STATE / "pending.json"
+ENTRY = BIN / "hy2jieshu"
+PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+COMPONENTS = {
+    "hy2": ("HY2 节点", ("hy2.sh",), (BIN / "hy2_mktemp.sh", BIN / "hy2_audit.sh",
+            BIN / "hy2_doctor.sh", Path("/usr/local/lib/hy2/common.sh"),
+            Path("/usr/local/lib/hy2/quota-lib.sh"), Path("/usr/local/lib/hy2/iplimit-lib.sh"),
+            Path("/root/onekey_hy2_main_tls.sh"))),
+    "wg": ("WireGuard VPS", ("vpswg.sh", "hy2-wg.py", "wg-reconcile.py", "natjichang.sh"),
+           (BIN / "hy2-wg", BIN / "jieshu-wg", BIN / "wg_nat_guard.sh",
+            BIN / "wg_nat_healthcheck.sh", BIN / "hy2_mktemp_nat.sh")),
+    "traffic": ("HY2 每日流量", ("traffic.py",), (BIN / "hy2_traffic",)),
+    "guard": ("黑白名单与端口封禁", ("hy2-guard.py",), (BIN / "hy2-guard",)),
+    "abuse": ("HY2 访问审计", ("hy2-abuse.py",), (BIN / "hy2-abuse",)),
+    "portbw": ("TBF 端口限速", ("portbw-install.sh", "portbw.py", "portbw-tbf.service"),
+               (BIN / "portbw", UNITS / "portbw-tbf.service")),
+    "socks5": ("SOCKS5", ("socks5-install.sh", "socks5.py", "socks5-traffic.py",
+               "socks5-audit.py", "jieshu-portstate.py"), (BIN / "socks5", BIN / "socks5-traffic",
+               Path("/usr/local/lib/socks5-manager/socks5.py"),
+               Path("/usr/local/lib/socks5-manager/traffic.py"),
+               Path("/usr/local/lib/socks5-manager/audit.py"),
+               Path("/usr/local/lib/jieshu-portstate.py"))),
+}
+GROUP = {"hy2", "wg", "traffic", "guard", "abuse"}
+VERSION = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+(?:[-.][A-Za-z0-9.-]+)?\Z")
+
+
+class Failure(Exception):
+    pass
+
+
+def run(*args, env=None, capture=False, check=True, timeout=None):
+    result = subprocess.run([str(arg) for arg in args], capture_output=capture, text=True,
+                            encoding="utf-8", errors="replace", timeout=timeout,
+                            env={"PATH": PATH, "HOME": "/root", "LANG": "C.UTF-8",
+                                 "TERM": os.environ.get("TERM", "dumb"), **(env or {})})
+    if check and result.returncode:
+        if capture and result.stderr:
+            print(result.stderr.strip(), file=sys.stderr)
+        raise Failure(f"{Path(args[0]).name} 执行失败（退出码 {result.returncode}）")
+    return result.stdout.strip() if capture and check else result
+
+
+def read(path):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+
+
+def atomic(path, data, mode=0o600):
+    fd, name = tempfile.mkstemp(prefix=".", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            os.fchmod(handle.fileno(), mode)
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(name, path)
+        sync_directory(path.parent)
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
+
+
+def sync_directory(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def save(path, data):
+    atomic(path, (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode())
+
+
+@contextmanager
+def deployment_lock():
+    STATE.mkdir(mode=0o700, exist_ok=True)
+    fd = os.open(STATE / "deploy.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Failure("已有组合安装或更新在执行。") from None
+        yield
+    finally:
+        os.close(fd)
+
+
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def verify_release(directory):
+    index = read(directory / ".fingerprints.json")
+    if not index or any(not (directory / name).is_file() or (directory / name).is_symlink()
+                        or digest(directory / name) != sha for name, sha in index.items()):
+        raise Failure("发布目录源码指纹不匹配。")
+    manifest = read(directory / "shared-components.json")
+    for item in manifest["files"]:
+        path = directory / item["path"]
+        if item["path"] in index and digest(path) != item["sha256"]:
+            raise Failure(f"复用组件 SHA256 不匹配：{path.name}")
+
+
+def fingerprint(name):
+    return hashlib.sha256(b"".join(bytes.fromhex(digest(SOURCE / file))
+                                   for file in COMPONENTS[name][1])).hexdigest()
+
+
+def installed(name):
+    return any(os.path.lexists(path) for path in COMPONENTS[name][2])
+
+
+def signatures(name):
+    return {str(path): (os.readlink(path) + " " if path.is_symlink() else "") + digest(path)
+            for path in COMPONENTS[name][2] if path.is_file()}
+
+
+def is_active(unit):
+    return run("systemctl", "is-active", "--quiet", unit, check=False).returncode == 0
+
+
+def script(name, *args, **kwargs):
+    return run("bash", SOURCE / name, *args, **kwargs)
+
+
+def publish():
+    if os.path.lexists(ENTRY) and (not ENTRY.is_symlink() or ENTRY.resolve().parent.parent != RELEASES):
+        raise Failure(f"{ENTRY} 由其他程序占用。")
+    temp = Path(tempfile.mkdtemp(prefix=".hy2jieshu.", dir=BIN))
+    try:
+        (temp / ENTRY.name).symlink_to(SOURCE / "hy2jieshu.py")
+        os.replace(temp / ENTRY.name, ENTRY)
+        sync_directory(BIN)
+    finally:
+        (temp / ENTRY.name).unlink(missing_ok=True)
+        temp.rmdir()
+
+
+def host(value):
+    value = value.lower().rstrip(".")
+    if "." not in value or value.replace(".", "").isdigit() or len(value) > 253 or not all(
+            re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+            for label in value.split(".")):
+        raise Failure("请输入有效的 TLS 域名。")
+    return value
+
+
+def core_version(requested):
+    if requested in ("", "latest"):
+        with urllib.request.urlopen("https://api.github.com/repos/apernet/hysteria/releases/latest", timeout=15) as response:
+            tag = json.load(response)["tag_name"]
+            requested = tag[len("app/"):] if tag.startswith("app/") else tag
+    if not VERSION.fullmatch(requested):
+        raise Failure("Hysteria 版本需采用 vX.Y.Z 格式。")
+    return requested
+
+
+def first_setup(args):
+    domain = host(args.domain or input("HY2 域名（使用 ACME 时先配置本机 A 记录）: ").strip())
+    version = args.core_version
+    if version is None:
+        version = input("Hysteria 核心版本（留空固定为官方稳定最新版）: ").strip()
+    mode = args.tls
+    if mode is None:
+        mode = {"": "acme", "1": "acme", "2": "existing"}.get(
+            input("TLS 方式 1. ZeroSSL  2. 导入证书 [1]: ").strip())
+    if mode not in {"acme", "existing"}:
+        raise Failure("无效的 TLS 方式。")
+    options = dict(domain=domain, core=core_version(version), tls=mode)
+    if mode == "acme":
+        email = args.email or input("ZeroSSL 邮箱: ").strip()
+        if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
+            raise Failure("请输入有效的证书通知邮箱。")
+        options["email"] = email
+    else:
+        for key, prompt in (("cert", "完整证书 PEM 路径: "), ("key", "私钥 PEM 路径: ")):
+            path = Path(getattr(args, key) or input(prompt).strip()).resolve()
+            if not path.is_file():
+                raise Failure(f"证书或私钥文件不存在：{path}")
+            options[key] = str(path)
+    return options
+
+
+def install_hy2(options, updating):
+    if updating:
+        if not MAIN.is_file():
+            raise Failure("主节点状态缺失，请恢复状态后重试。")
+        script("hy2.sh", "refresh")
+        return
+    if MAIN.is_file() and is_active("hy2.service"):
+        return
+    script("hy2.sh")
+    settings = {"HY_DOMAIN": options["domain"], "ACME_EMAIL": options.get("email", ""),
+                "HY2_TLS_MODE": options["tls"], "HYSTERIA_VERSION": options["core"]}
+    text = DEFAULTS.read_text(encoding="utf-8")
+    for name, value in settings.items():
+        line = f"{name}={shlex.quote(value)}"
+        text, count = re.subn(rf"(?m)^{name}=.*$", lambda _: line, text)
+        if not count:
+            text += line + "\n"
+    atomic(DEFAULTS, text.encode())
+    if options["tls"] == "existing":
+        destination = Path("/etc/hysteria/certs") / options["domain"]
+        destination.mkdir(mode=0o700, parents=True, exist_ok=True)
+        for name, key in (("fullchain.pem", "cert"), ("privkey.pem", "key")):
+            path = destination / name
+            data = Path(options[key]).read_bytes()
+            if path.exists() and path.read_bytes() != data:
+                raise Failure("目标证书路径已有不同文件，请核对安装计划。")
+            if not path.exists():
+                atomic(path, data)
+    run("bash", "/root/onekey_hy2_main_tls.sh", env={"HY2_SHOW_LINKS": "0"})
+    if not is_active("hy2.service"):
+        raise Failure("HY2 主服务尚未运行。")
+    print("主节点链接位于 /root/hy2_main_url.txt，可在菜单查看。")
+
+
+def install_component(name, options, updating):
+    print(f"\n安装或更新 {COMPONENTS[name][0]}", flush=True)
+    if name == "hy2":
+        install_hy2(options, updating)
+    elif name == "traffic":
+        run("python3", "-I", SOURCE / "traffic.py", "--install")
+    elif name == "wg":
+        script("vpswg.sh", "refresh" if updating else "install", str(options.get("wg_port", 51820)))
+        script("natjichang.sh")
+    elif name == "guard":
+        run("python3", "-I", SOURCE / "hy2-guard.py", "install")
+    elif name == "abuse":
+        data = (SOURCE / "hy2-abuse.py").read_bytes()
+        compile(data, "hy2-abuse.py", "exec")
+        atomic(BIN / "hy2-abuse", data, 0o755)
+    elif name == "portbw":
+        if not (BIN / "portbw").exists():
+            if not shutil.which("tc"):
+                run("apt-get", "update", "-o", "Acquire::Retries=3")
+                run("apt-get", "install", "-y", "iproute2", env={"DEBIAN_FRONTEND": "noninteractive"})
+            script("portbw-install.sh", "check")
+            script("portbw-install.sh", "install")
+        else:
+            script("portbw-install.sh", "upgrade")
+        script("portbw-install.sh", "verify")
+    elif name == "socks5":
+        script("socks5-install.sh", "update" if installed(name) else "install",
+               env={"AUTO_DEPS": "1", "JIESHU_MANAGED_SOCKS5": "1"})
+
+
+def refuse_unmanaged(name):
+    extra = {
+        "hy2": (MAIN, DEFAULTS, Path("/etc/hysteria/main.yaml"), UNITS / "hy2.service",
+                Path("/var/lib/hy2/temp"), Path("/var/lib/hy2/uninstalled-units")),
+        "wg": (Path("/etc/wireguard/wg-nat.conf"), Path("/etc/wireguard/wg-nat.env"),
+               Path("/etc/wireguard/wg-nat.jieshu")),
+        "portbw": (Path("/etc/portbw/config.json"), Path("/usr/local/lib/portbw/portbw.py"),
+                   UNITS / "portbw-watch.service"),
+    }.get(name, ())
+    if installed(name) or any(os.path.lexists(path) for path in extra):
+        raise Failure(f"检测到独立或旧版 {COMPONENTS[name][0]}。本入口仅支持全新部署，原组件归属保持不变。")
+    if name == "hy2" and shutil.which("hysteria"):
+        raise Failure("已存在独立 Hysteria 核心，请在全新系统部署。")
+
+
+def verify_installed(name, record):
+    if record["installed"] != signatures(name):
+        raise Failure(f"{COMPONENTS[name][0]} 的已安装文件与登记不符。")
+
+
+def continue_plan(plan):
+    versions = read(VERSIONS)
+    for name in plan["remaining"]:
+        current = versions.get(name)
+        expected = fingerprint(name)
+        if current and expected == current["fingerprint"]:
+            verify_installed(name, current)
+            print(f"指纹一致，跳过 {COMPONENTS[name][0]}。")
+        else:
+            if plan.get("working") != name:
+                if current:
+                    verify_installed(name, current)
+                else:
+                    refuse_unmanaged(name)
+                plan["working"] = name
+                save(PENDING, plan)
+            options = plan["options"]
+            install_component(name, options, bool(current))
+            actual = signatures(name)
+            if len(actual) != len(COMPONENTS[name][2]):
+                raise Failure(f"{COMPONENTS[name][0]} 缺少安装产物。")
+            versions[name] = dict(sha=REF, fingerprint=expected, installed=actual)
+            save(VERSIONS, versions)
+        plan["remaining"] = plan["remaining"][1:]
+        plan.pop("working", None)
+        save(PENDING, plan)
+    publish()
+    PENDING.unlink()
+    sync_directory(STATE)
+    print(f"部署完成 {REF}")
+
+
+def start(requested, args=None):
+    with deployment_lock():
+        if PENDING.exists():
+            raise Failure("已有待续办计划，请运行 hy2jieshu resume。")
+        versions = read(VERSIONS)
+        names = set(requested) if requested is not None else set(versions)
+        if requested is not None and names & GROUP:
+            names.add("hy2")
+        for name in names:
+            if name in versions:
+                verify_installed(name, versions[name])
+            else:
+                refuse_unmanaged(name)
+        options = first_setup(args) if "hy2" in names and "hy2" not in versions else {}
+        if args and args.wg_port:
+            if not 1 <= args.wg_port <= 65535:
+                raise Failure("WireGuard UDP 端口超出范围。")
+            options["wg_port"] = args.wg_port
+        plan = dict(ref=REF, remaining=[name for name in COMPONENTS if name in names], options=options)
+        save(PENDING, plan)
+        if not os.path.lexists(ENTRY):
+            publish()
+        continue_plan(plan)
+
+
+def status():
+    versions = read(VERSIONS)
+    states = {"hy2": "hy2.service", "wg": "wg-quick@wg-nat.service",
+              "traffic": "hy2-traffic.timer", "portbw": "portbw-tbf.service",
+              "socks5": "socks5-watch.timer"}
+    print(f"hy2jieshu {REF}")
+    for name, (label, _, _) in COMPONENTS.items():
+        record = versions.get(name)
+        if record:
+            health = "已安装" if name not in states else "运行中" if is_active(states[name]) else "未运行"
+            if name == "guard":
+                result = run("hy2-guard", "audit", capture=True, check=False)
+                health = "防护生效" if result.returncode == 0 else "防护异常"
+            if record["installed"] != signatures(name):
+                health = "已安装文件有变更"
+            print(f"  {label}  {health}  {record['sha'][:12]}  SHA256 {record['fingerprint']}")
+        elif installed(name):
+            print(f"  {label}  独立安装或待续办")
+    plan = read(PENDING)
+    if plan:
+        print(f"  待续办 {plan['ref']}   " + "、".join(plan["remaining"]))
+
+
+def resume():
+    with deployment_lock():
+        plan = read(PENDING)
+        if not plan:
+            print("没有待续办计划。")
+            return
+        if plan["ref"] == REF:
+            continue_plan(plan)
+            return
+    if not re.fullmatch(r"[a-f0-9]{40}", plan["ref"]):
+        raise Failure("待办计划的固定版本无效。")
+    directory = RELEASES / plan["ref"]
+    verify_release(directory)
+    os.execv(sys.executable, [sys.executable, "-I", str(directory / "hy2jieshu.py"), "resume"])
+
+
+def parse(argv):
+    parser = argparse.ArgumentParser(prog="hy2jieshu", description=__doc__)
+    commands = parser.add_subparsers(dest="action")
+    setup = commands.add_parser("setup")
+    setup.add_argument("components", nargs="+", choices=tuple(COMPONENTS))
+    setup.add_argument("--domain")
+    setup.add_argument("--email")
+    setup.add_argument("--tls", choices=("acme", "existing"))
+    setup.add_argument("--cert")
+    setup.add_argument("--key")
+    setup.add_argument("--core-version")
+    setup.add_argument("--wg-port", type=int)
+    commands.add_parser("status")
+    commands.add_parser("resume")
+    update = commands.add_parser("update")
+    update.add_argument("--ref")
+    update.add_argument("--apply-release", action="store_true", help=argparse.SUPPRESS)
+    core = commands.add_parser("core")
+    core.add_argument("version")
+    wg = commands.add_parser("wg")
+    wg.add_argument("args", nargs=argparse.REMAINDER)
+    return parser.parse_args(argv)
+
+
+def main(argv=None):
+    os.umask(0o077)
+    if os.geteuid() != 0:
+        raise Failure("请使用 root 运行。")
+    if SOURCE.parent != RELEASES or not re.fullmatch(r"[a-f0-9]{40}", REF):
+        raise Failure("请使用 hy2jieshu.sh 下载并运行固定发布包。")
+    verify_release(SOURCE)
+    args = parse(argv)
+    if args.action == "setup":
+        start(args.components, args)
+    elif args.action == "status":
+        status()
+    elif args.action == "resume":
+        resume()
+    elif args.action == "wg":
+        run(BIN / "hy2-wg", *args.args)
+    elif args.action == "core":
+        with deployment_lock():
+            if PENDING.exists() or "hy2" not in read(VERSIONS):
+                raise Failure("请先完成 HY2 安装或续办。")
+            verify_installed("hy2", read(VERSIONS)["hy2"])
+            run("bash", "/root/onekey_hy2_main_tls.sh",
+                env={"HYSTERIA_VERSION": core_version(args.version), "HY2_SHOW_LINKS": "0"})
+    elif args.action == "update":
+        if args.apply_release:
+            start(None)
+        else:
+            if PENDING.exists():
+                raise Failure("已有待续办计划，请运行 hy2jieshu resume。")
+            flags = ["--ref", args.ref] if args.ref else []
+            script("hy2jieshu.sh", *flags, "update", "--apply-release")
+    else:
+        menu = runpy.run_path(str(SOURCE / "hy2-menu.py"))
+        menu["menu"](sys.modules[__name__])
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (Failure, OSError, ValueError, KeyError, EOFError, KeyboardInterrupt, subprocess.TimeoutExpired) as error:
+        print(f"hy2jieshu: {error or type(error).__name__}", file=sys.stderr)
+        sys.exit(1)

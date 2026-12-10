@@ -61,11 +61,11 @@ remove_owned_tables() {
 }
 
 remove_node_bandwidth() {
-  local port="$1" state_dir="${2:-/var/lib/portbw/ports}" cli="${3:-/usr/local/sbin/portbw}"
+  local port="$1" owner="$2"
   [[ "$port" =~ ^[0-9]{1,5}$ ]] && (( 10#$port >= 1 && 10#$port <= 65535 )) \
     || { refuse "invalid managed bandwidth port: $port"; return 1; }
-  [[ -e "$state_dir/$port.json" || -L "$state_dir/$port.json" ]] || return 0
-  [[ -x "$cli" ]] && "$cli" del "$port" \
+  [[ "$owner" =~ ^[a-f0-9]{32}$ && -e /var/lib/portbw-tbf/policies.json ]] || return 0
+  ( source /usr/local/lib/hy2/common.sh && hy2_drop_owned_portbw "$port" "$owner" ) \
     || { refuse "cannot remove bandwidth policy for HY2 port $port; metadata retained"; return 1; }
 }
 
@@ -219,7 +219,8 @@ main() {
       key=PORT
       [[ "$file" == /var/lib/hy2/main/main.env ]] && key=MAIN_PORT
       port="$(sed -n "s/^${key}=//p" "$file" | head -n1)"
-      remove_node_bandwidth "$port" || return 1
+      owner="$(sed -n 's/^PORTBW_OWNER=//p' "$file" | head -n1)"
+      remove_node_bandwidth "$port" "$owner" || return 1
     done
   fi
   remove_owned_tables || return 1

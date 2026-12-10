@@ -237,15 +237,18 @@ def save_state(path, state):
     atomic_write(path, (json.dumps(state, ensure_ascii=False, sort_keys=True) + '\n').encode())
 
 
+def accounting_day(today, days):
+    return max(today, dt.date.fromisoformat(max(days, default=today.isoformat())))
+
+
 def prune(state, nodes, today):
-    cutoff = (today - dt.timedelta(days=29)).isoformat()
     for tag in list(state['users']):
         record = state['users'][tag]
         if tag not in nodes or record['key'] != nodes[tag]['key']:
             del state['users'][tag]
             continue
-        record['days'] = {day: value for day, value in record['days'].items()
-                          if cutoff <= day <= today.isoformat()}
+        cutoff = (accounting_day(today, record['days']) - dt.timedelta(days=29)).isoformat()
+        record['days'] = {day: value for day, value in record['days'].items() if day >= cutoff}
 
 
 def collect(root=STATE, backend=None, now=None):
@@ -266,7 +269,8 @@ def collect(root=STATE, backend=None, now=None):
     for tag, node in nodes.items():
         record = state['users'].setdefault(
             tag, dict(tag=tag, port=node['port'], key=node['key'], days={}, last={}))
-        day = record['days'].setdefault(today.isoformat(), {'upload': 0, 'download': 0})
+        date = accounting_day(today, record['days']).isoformat()
+        day = record['days'].setdefault(date, {'upload': 0, 'download': 0})
         for direction, column in [('u', 'upload'), ('d', 'download')]:
             name = selected[(tag, direction)]
             if name is None:

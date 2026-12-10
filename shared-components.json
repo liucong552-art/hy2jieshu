@@ -1,0 +1,56 @@
+{
+  "repository": "https://github.com/liucong552-art/jieshu",
+  "commit": "bccc7a5d1f624aa93ec957ef7b63476d7be7e119",
+  "files": [
+    {
+      "path": "socks5.py",
+      "sha256": "c42b01103b2bad534e9ed4a66de6a56cd2756d0b3bc9e5da7cc91e266c241435",
+      "git_blob": "50b4852c62e0402dd679cd4c656d593586c98abf"
+    },
+    {
+      "path": "socks5-install.sh",
+      "sha256": "cdd52585d610474f6588b5bf23567c4f583538948eec030ab610cda2afa747f1",
+      "git_blob": "fca230d41a0774c7faa31369bf19aae46ad3df4e"
+    },
+    {
+      "path": "socks5-traffic.py",
+      "sha256": "d3e75d37c3c4543944d073257b158b01651fab37243b38682ddd0516787f3cd8",
+      "git_blob": "47a4aad13e1c7b5c550dd80c5512d89ca0fd3ec5"
+    },
+    {
+      "path": "socks5-audit.py",
+      "sha256": "e0f288c77c6354319226cbbd2435e093b3f323b16636b50eb8cec26bee8bccb0",
+      "git_blob": "4a27407cfae7a3ad88cd584a812fa8a1b8add9a6"
+    },
+    {
+      "path": "jieshu-portstate.py",
+      "sha256": "bf7ab2fe681ecbc1cb3383d21b4f049dd4cc1f4f9981b59b21ee1b4cc05e7cc5",
+      "git_blob": "455dd23e5eab222247b7c295b283df3988d4a9ac"
+    },
+    {
+      "path": "tests/test_socks5_access_audit.py",
+      "sha256": "eed5a9134a702c823401feb5d6ae3d67db476db057d8e88daeb7530ea5516787",
+      "git_blob": "6995198e49287034be85920e007dd351a36edd73"
+    },
+    {
+      "path": "portbw.py",
+      "sha256": "747d6c5435db71e8efdc6d02f6541405ac3198a70f8db8f4e18ce79fb422d7e3",
+      "git_blob": "2936e4cc618ff8306866512d1690268bf238fda8"
+    },
+    {
+      "path": "portbw-install.sh",
+      "sha256": "32cb810cde2c3c92d3c366b2542f1687db3c3dbf6da69134ed8e8a78d19bd1b3",
+      "git_blob": "d146bb826f07614ce6c0b20f5d823cde547103f9"
+    },
+    {
+      "path": "portbw-tbf.service",
+      "sha256": "ef0bddf1146791b3e541bf7a0d78d55dd1c2f4892323c3331895998a61262c31",
+      "git_blob": "1e8732210d9756ce23947d4dc41a6c4d53ef1519"
+    },
+    {
+      "path": "wg-reconcile.py",
+      "sha256": "9f7ceb164df70a1d2008e54de762ed52be972975a9702f3e65ff3afd8123b625",
+      "git_blob": "7546b99f9c294c28cb86ef13e5116c1870a67466"
+    }
+  ]
+}

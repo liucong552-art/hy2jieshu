@@ -43,7 +43,7 @@ class GuardTest(unittest.TestCase):
         self.assertIn("add table inet hy2_manual_guard", new)
         self.assertIn("hook input priority -20", new)
         self.assertIn("hook prerouting priority -150", new)
-        self.assertIn("iifname != \"lo\" meta l4proto { tcp, udp } th dport 40020", new)
+        self.assertIn("iifname != \"lo\" udp dport 40020", new)
         self.assertIn("ip saddr 198.51.100.0/24", new)
         self.assertIn("ip6 saddr 2001:db8::/32", new)
         self.assertIn("flush chain inet hy2_manual_guard input", old)
@@ -54,7 +54,7 @@ class GuardTest(unittest.TestCase):
             self.assertNotIn("hy2_iplimit", batch)
             self.assertNotIn("wg-nat", batch)
 
-    def test_pause_and_ban_cover_tcp_udp_only_at_selected_port(self):
+    def test_pause_and_ban_cover_udp_only_at_selected_port(self):
         st = {"schema": 1, "paused": [40020],
               "bans": {"40020": ["198.51.100.1/32", "2001:db8::1/128"]}}
         for exists in (False, True):
@@ -62,7 +62,7 @@ class GuardTest(unittest.TestCase):
                      if line.startswith("add rule ")]
             self.assertEqual(len(rules), 3)
             for rule in rules:
-                self.assertIn(" meta l4proto { tcp, udp } th dport 40020 ", rule)
+                self.assertIn(" udp dport 40020 ", rule)
                 self.assertNotIn("dport 22", rule)
                 self.assertNotIn("dport 40021", rule)
 
@@ -76,7 +76,7 @@ class GuardTest(unittest.TestCase):
              mock.patch.object(guard, "update") as update:
             guard.cli()
         update.assert_called_once_with({"schema": 1, "paused": [40021],
-                                        "bans": {"40020": ["198.51.100.0/24"]}})
+                                        "bans": {"40020": ["198.51.100.0/24"]}, "allowed": {}})
 
     def test_forget_atomically_removes_only_deleted_node_state(self):
         state = {"schema": 1, "paused": [40020, 40021], "bans": {
@@ -90,7 +90,14 @@ class GuardTest(unittest.TestCase):
             guard.cli()
         require_owner.assert_not_called()
         update.assert_called_once_with({"schema": 1, "paused": [40021],
-                                        "bans": {"40021": ["2001:db8::/32"]}})
+                                        "bans": {"40021": ["2001:db8::/32"]}, "allowed": {}})
+
+    def test_allowlist_filters_both_address_families(self):
+        data = guard.empty_state()
+        data["allowed"] = {"40020": ["198.51.100.1"]}
+        rules = guard.nft_commands(data, False)
+        self.assertIn("meta nfproto ipv4 ip saddr != { 198.51.100.1/32 } udp dport 40020", rules)
+        self.assertIn("meta nfproto ipv6 udp dport 40020", rules)
 
     def test_node_cleanup_preserves_metadata_when_guard_forget_fails(self):
         source = (SOURCE.parent / "hy2.sh").read_text(encoding="utf-8")
@@ -121,7 +128,7 @@ class GuardTest(unittest.TestCase):
 
     def test_update_rolls_back_on_disk_write_failure(self):
         old = guard.empty_state()
-        fresh = {"schema": 1, "paused": [40020], "bans": {}}
+        fresh = {"schema": 1, "paused": [40020], "bans": {}, "allowed": {}}
         with mock.patch.object(guard, "load", return_value=old), \
              mock.patch.object(guard, "apply") as apply, \
              mock.patch.object(guard, "save", side_effect=OSError("disk full")):

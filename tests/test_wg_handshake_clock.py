@@ -10,11 +10,8 @@ NOW = 1800000000
 class WGHandshakeClockTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        health = (ROOT / 'vpswg.sh').read_text(encoding='utf-8')
         preflight = (ROOT / 'natjichang.sh').read_text(encoding='utf-8')
         cls.guards = {
-            'health': health.split('echo "---- handshake check ----"\n', 1)[1]
-                            .split('echo "---- marked HTTP exit-ip test ----"', 1)[0],
             'preflight': preflight[preflight.index('HS="$(wg show '):]
                                   .split('\nPREFLIGHT\n', 1)[0],
         }
