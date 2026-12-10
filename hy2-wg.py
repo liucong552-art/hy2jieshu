@@ -98,6 +98,29 @@ def policy_rules(apply):
             run("ip", family, "rule", "add", "priority", priority, *arguments, "lookup", TABLE)
 
 
+def check_route_table(family):
+    label = f"{family} 策略路由表 {TABLE}"
+    result = subprocess.run(["ip", "-j", family, "route", "show", "table", str(TABLE)],
+                            text=True, capture_output=True, env={**os.environ, "LC_ALL": "C"},
+                            timeout=45)
+    output = result.stdout.strip()
+    if result.returncode:
+        diagnostic = result.stderr.strip()
+        missing = f"Error: ipv{family[1:]}: FIB table does not exist.\nDump terminated"
+        # iproute2 can leave the JSON array open when the kernel reports a missing table.
+        if result.returncode == 2 and diagnostic == missing and output in ("", "[", "[]"):
+            return
+        raise ValueError(f"查询 {label}失败（退出码 {result.returncode}）：{diagnostic or '无错误详情'}")
+    try:
+        routes = json.loads(output)
+    except json.JSONDecodeError as error:
+        raise ValueError(f"查询 {label}返回了无效 JSON。") from error
+    if not isinstance(routes, list) or any(not isinstance(route, dict) for route in routes):
+        raise ValueError(f"查询 {label}返回了无效的路由列表。")
+    if routes:
+        raise ValueError(f"{label} 已被占用。")
+
+
 def guard(down=False):
     for family in ("-4", "-6"):
         run("ip", family, "route", "replace", "prohibit", "default",
@@ -127,10 +150,7 @@ def install(action, port):
             check_subnet(PLACEHOLDER)
             policy_rules(False)
             for family in ("-4", "-6"):
-                occupied = run("ip", "-j", family, "route", "show", "table", TABLE,
-                               capture=True, check=False)
-                if occupied and json.loads(occupied):
-                    raise ValueError(f"{family} 策略路由表 {TABLE} 已被占用。")
+                check_route_table(family)
             if run("ss", "-H", "-lun", f"sport = :{port}", capture=True):
                 raise ValueError(f"UDP {port} 已被占用。")
         if SHARED.exists() and hashlib.sha256(SHARED.read_bytes()).hexdigest() != COORDINATOR_SHA:
