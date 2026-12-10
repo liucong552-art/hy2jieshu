@@ -188,23 +188,10 @@ CURRENT_RULE_PRIORITY="$(sed -n 's/^RULE_PRIORITY=//p' "$WG_STATE_FILE" | head -
    && "$CURRENT_RULE_PRIORITY" == "$RULE_PRIORITY" ]] \
   || hy2_die "WG-NAT 策略参数已变化；请删除并重新创建该 NAT 临时节点"
 
-exec 8>"/run/lock/hy2-nat-oif-${WG_IF}.lock"
-flock -w 30 8 || hy2_die "${WG_IF} 的 HY2 OIF 路由锁繁忙"
-
 systemctl is-active --quiet "wg-quick@${WG_IF}.service" \
   || hy2_die "wg-quick@${WG_IF} 未运行"
 [[ -x /usr/local/sbin/wg_nat_guard.sh ]] || hy2_die "缺少 wg_nat_guard.sh"
 /usr/local/sbin/wg_nat_guard.sh "$WG_IF"
-
-RULE_LINES="$(ip -4 rule show | awk -v p="${OIF_RULE_PRIORITY}:" '$1 == p {print}')"
-if [[ -n "$RULE_LINES" ]]; then
-  while IFS= read -r line; do
-    [[ "$line" == *" oif ${WG_IF} "* && "$line" == *" lookup ${TABLE_ID}"* ]] \
-      || hy2_die "OIF_RULE_PRIORITY=${OIF_RULE_PRIORITY} 被其他策略占用：${line}"
-  done <<<"$RULE_LINES"
-else
-  ip -4 rule add priority "$OIF_RULE_PRIORITY" oif "$WG_IF" lookup "$TABLE_ID"
-fi
 
 ROUTE_RESULT="$(ip -4 route get 1.1.1.1 oif "$WG_IF" 2>/dev/null || true)"
 [[ "$ROUTE_RESULT" == *" dev ${WG_IF} "* || "$ROUTE_RESULT" == *" dev ${WG_IF}" ]] \

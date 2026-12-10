@@ -1027,6 +1027,23 @@ hy2_main_cert_paths() {
   printf '%s\n%s\n' "/etc/hysteria/certs/${domain}/fullchain.pem" "/etc/hysteria/certs/${domain}/privkey.pem"
 }
 
+hy2_drop_owned_portbw() {
+  local port="$1" owner="$2" match
+  local state="${3:-/var/lib/portbw-tbf/policies.json}"
+  local cli="${4:-/usr/local/sbin/portbw}"
+  [[ "$owner" =~ ^[a-f0-9]{32}$ && -e "$state" ]] || return 0
+  match="$(python3 -c '
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as stream:
+    state = json.load(stream)
+if state.get("version") != 1:
+    sys.exit("未知限速策略版本")
+print(state["ports"].get(sys.argv[2], {}).get("owner") == sys.argv[3])
+' "$state" "$port" "$owner")" || return 1
+  [[ "$match" == True ]] || return 0
+  [[ -x "$cli" ]] && "$cli" delete-owned "$port" "$owner"
+}
+
 hy2_tls_valid() {
   local cert="$1" key="$2" domain="$3" cert_pk key_pk
   [[ -s "$cert" && -s "$key" ]] || return 1
@@ -3185,7 +3202,7 @@ main() {
   install_hysteria
   local hy_bin runtime_version
   hy_bin="$(command -v hysteria)"
-  runtime_version="$(timeout 10 "$hy_bin" version 2>/dev/null | head -n1 | tr -d '\r' || true)"
+  runtime_version="$(timeout 10 "$hy_bin" version 2>/dev/null | sed -n 's/^[[:space:]]*Version:[[:space:]]*//p' | tr -d '\r' || true)"
 
   echo
   echo "=== 3. 校验 TLS 证书 ==="
@@ -3848,9 +3865,6 @@ fi
 # stop until the flock timeout and get this ExecStopPost killed mid-run.
 PORT="$(hy2_temp_port_from_any "$TAG" 2>/dev/null || true)"
 LANDING="$(hy2_meta_get "$META" LANDING 2>/dev/null || true)"
-WG_IF="$(hy2_meta_get "$META" WG_IF 2>/dev/null || true)"
-TABLE_ID="$(hy2_meta_get "$META" TABLE_ID 2>/dev/null || true)"
-OIF_RULE_PRIORITY="$(hy2_meta_get "$META" OIF_RULE_PRIORITY 2>/dev/null || true)"
 
 if [[ "$FORCE" != "1" && -f "$META" ]]; then
   EXPIRE_EPOCH="$(hy2_meta_get "$META" EXPIRE_EPOCH || true)"
@@ -3931,34 +3945,15 @@ if [[ "$PORT" =~ ^[0-9]+$ ]]; then
   fi
   # The owner token binds TBF policy to this particular node instance.
   PORTBW_OWNER="$(hy2_meta_get "$META" PORTBW_OWNER || true)"
-  if [[ "$PORTBW_OWNER" =~ ^[a-f0-9]{32}$ && -e /var/lib/portbw-tbf/policies.json ]]; then
-    if [[ ! -x /usr/local/sbin/portbw ]] \
-      || ! /usr/local/sbin/portbw delete-owned "$PORT" "$PORTBW_OWNER" >/dev/null; then
-      echo "❌ portbw:${PORT} 清理失败；保留元数据以便重试" >&2
-      exit 1
-    fi
+  if ! hy2_drop_owned_portbw "$PORT" "$PORTBW_OWNER" >/dev/null; then
+    echo "❌ portbw:${PORT} 清理失败；保留元数据以便重试" >&2
+    exit 1
   fi
 fi
 
 rm -f "$STOPPOST_BYPASS_FILE"
 rm -f "$CFG" "$META" "$UNIT_FILE" "$URL_FILE"
 rm -f -- "/var/lib/hy2/uninstalled-units/${TAG}.service"
-if [[ "$LANDING" == "nat" && -n "$WG_IF" && "$TABLE_ID" =~ ^[0-9]+$ \
-      && "$OIF_RULE_PRIORITY" =~ ^[0-9]+$ ]]; then
-  KEEP_OIF_RULE=0
-  for other_meta in "$HY2_TEMP_STATE_DIR"/*.env; do
-    [[ -f "$other_meta" ]] || continue
-    [[ "$(hy2_meta_get "$other_meta" LANDING 2>/dev/null || true)" == "nat" ]] || continue
-    [[ "$(hy2_meta_get "$other_meta" WG_IF 2>/dev/null || true)" == "$WG_IF" ]] || continue
-    [[ "$(hy2_meta_get "$other_meta" TABLE_ID 2>/dev/null || true)" == "$TABLE_ID" ]] || continue
-    [[ "$(hy2_meta_get "$other_meta" OIF_RULE_PRIORITY 2>/dev/null || true)" == "$OIF_RULE_PRIORITY" ]] || continue
-    KEEP_OIF_RULE=1
-    break
-  done
-  if (( KEEP_OIF_RULE == 0 )); then
-    while ip -4 rule del priority "$OIF_RULE_PRIORITY" oif "$WG_IF" lookup "$TABLE_ID" >/dev/null 2>&1; do :; done
-  fi
-fi
 systemctl daemon-reload >/dev/null 2>&1 || true
 /usr/local/sbin/hy2_temp_sub.sh >/dev/null 2>&1 || true
 hy2_log gc.log "[cleanup] tag=${TAG} port=${PORT:-unknown} mode=${MODE:-normal} force=${FORCE}"

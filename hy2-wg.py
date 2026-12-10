@@ -40,6 +40,7 @@ COORDINATOR_SHA = "9f7ceb164df70a1d2008e54de762ed52be972975a9702f3e65ff3afd8123b
 
 def run(*argv, capture=False, check=True, data=None, timeout=45):
     result = subprocess.run([str(arg) for arg in argv], text=True, capture_output=capture,
+                            env={**os.environ, "DEBIAN_FRONTEND": "noninteractive"},
                             check=check, input=data, timeout=timeout)
     return result.stdout.strip() if capture else result.returncode
 
@@ -130,7 +131,7 @@ def install(action, port):
             raise ValueError("本机已有其他版本的 WireGuard 协调器。")
         engine["install"]()
         write = engine["write_file"]
-        write(BIN / "hy2-wg", Path(__file__).read_bytes(), 0o755)
+        write(BIN / "hy2-wg", Path(__file__).read_text(encoding="utf-8"), 0o755)
         for entry, arguments in (
             ("wg_nat_guard.sh", "guard"),
             ("wg_nat_healthcheck.sh", "health"),

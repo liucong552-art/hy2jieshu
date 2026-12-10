@@ -237,13 +237,57 @@ def protection(api, p):
 
 
 @contextmanager
-def node_lock():
-    fd = os.open("/run/hy2/temp.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+def node_lock(name="temp"):
+    fd = os.open(f"/run/hy2/{name}.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         yield
     finally:
         os.close(fd)
+
+
+def renew(api, node):
+    hours = number(prompt("增加有效期（小时）"), 1, 596523)
+    if not confirm(f"续期端口 {node['port']}"):
+        return
+    with node_lock(), node_lock("quota"):
+        meta = fields(node["path"])
+        if (meta["CREATE_EPOCH"], meta["PASSWORD"]) != (node["meta"]["CREATE_EPOCH"], node["meta"]["PASSWORD"]):
+            raise ValueError("节点身份已变化。")
+        expires = int(meta["EXPIRE_EPOCH"])
+        if expires <= int(time.time()):
+            raise ValueError("节点已到期。")
+        new_expiry = expires + hours * 3600
+        duration = new_expiry - int(meta["CREATE_EPOCH"])
+        if not 0 < duration <= 2147483647:
+            raise ValueError("累计有效期超出范围。")
+        replacements = {"EXPIRE_EPOCH": new_expiry, "DURATION_SECONDS": duration}
+
+        def updated(path):
+            text = path.read_text(encoding="utf-8")
+            for key, value in replacements.items():
+                text, occurrences = re.subn(rf"(?m)^{key}=.*$", f"{key}={value}", text)
+                if occurrences != 1:
+                    raise ValueError(f"到期时间字段异常：{path.name}")
+            return text.encode()
+
+        data = updated(node["path"])
+        quota = ROOT / "quota" / f"{node['port']}.env"
+        if quota.is_file():
+            quota_data = fields(quota)
+            if quota_data.get("OWNER_KIND") != "temp" or quota_data.get("OWNER_TAG") != node["tag"]:
+                raise ValueError("现有配额归属与临时节点不符。")
+            original_quota = quota.read_bytes()
+            api.atomic(quota, updated(quota))
+            try:
+                api.atomic(node["path"], data)
+            except OSError:
+                api.atomic(quota, original_quota)
+                raise
+        else:
+            api.atomic(node["path"], data)
+    api.run("systemctl", "restart", node["unit"])
+    print("续期完成，原配额周期、连接地址和凭据继续有效。")
 
 
 def rates():
@@ -328,6 +372,7 @@ def node_menu(api, node):
          if confirm(f"清零端口 {p} 的本期累计用量") else None),
     ]
     if tag != "hy2":
+        actions.append(("续期", partial(renew, api, node)))
         actions.append(("永久删除节点", lambda: api.run("hy2_cleanup_one.sh", tag, env={"FORCE": "1"})
                         if confirm(f"永久删除端口 {p}") else None))
     if available(api, "traffic"):
@@ -379,15 +424,34 @@ def traffic(api):
 
 
 def socks5(api):
+    def add():
+        seconds = number(prompt("有效期（小时）", "24"), 1, 596523) * 3600
+        quota = prompt("流量配额 GiB（可留空）")
+        limit = number(prompt("来源 IP 数量上限", "0"), 0, 65535)
+        api.run("socks5", "add", "--seconds", seconds, "--ip-limit", limit,
+                *(["--quota-gib", quota] if quota else []))
+
     run_choice("SOCKS5 管理", [
         ("账号列表与配额", lambda: api.run("socks5", "list")),
-        ("创建账号", lambda: api.run("socks5", "add")),
+        ("创建账号", add),
         ("查询来源 IP 占位", lambda: api.run("socks5", "ip-show", port(prompt("监听端口")))),
         ("续期", lambda: api.run("socks5", "renew", port(prompt("监听端口")),
                                 number(prompt("增加有效秒数"), 1, 2147483647), "--confirm")),
         ("流量与访问审计", lambda: api.run("socks5", "access", port(prompt("监听端口")), "7")),
     ])
 
+
+def core_tls(api):
+    def certificate():
+        path = fields(api.MAIN)["TLS_CERT"]
+        api.run("openssl", "x509", "-in", path, "-noout", "-subject", "-issuer", "-dates")
+
+    run_choice("Hysteria 核心与 TLS", [
+        ("查看核心版本", lambda: api.run("hysteria", "version")),
+        ("查看 TLS 证书期限", certificate),
+        ("明确更新核心", lambda: api.main(["core", prompt("目标核心版本", "latest")])
+         if confirm("更新 Hysteria 核心并重启受管 Hysteria 服务") else None),
+    ])
 
 def menu(api):
     while True:
@@ -401,7 +465,7 @@ def menu(api):
                 ("导出有效 HY2 订阅", partial(subscriptions, api)),
                 ("一键故障诊断", lambda: api.run("hy2_doctor.sh")),
                 ("批量操作与待清理节点", partial(pending_nodes, api)),
-                ("Hysteria 核心版本与 TLS", lambda: api.run("hy2_doctor.sh")),
+                ("Hysteria 核心版本与 TLS", partial(core_tls, api)),
             ])
         if available(api, "traffic"):
             actions.append(("今日及最近 30 天流量", partial(traffic, api)))
