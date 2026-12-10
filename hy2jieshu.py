@@ -51,9 +51,15 @@ COMPONENTS = {
 }
 GROUP = {"hy2", "wg", "traffic", "guard", "abuse"}
 VERSION = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+(?:[-.][A-Za-z0-9.-]+)?\Z")
+RELEASE_MANIFEST = "release-files.json"
+MENU_FILES = {"hy2-menu.py", "hy2-menu-views.py", "hy2-socks-history.py", "hy2-socks-whitelist.py"}
 
 
 class Failure(Exception):
+    pass
+
+
+class InvalidRelease(Failure):
     pass
 
 
@@ -122,15 +128,45 @@ def digest(path):
 
 
 def verify_release(directory):
-    index = read(directory / ".fingerprints.json")
-    if not index or any(not (directory / name).is_file() or (directory / name).is_symlink()
-                        or digest(directory / name) != sha for name, sha in index.items()):
-        raise Failure("发布目录源码指纹不匹配。")
-    manifest = read(directory / "shared-components.json")
-    for item in manifest["files"]:
-        path = directory / item["path"]
-        if item["path"] in index and digest(path) != item["sha256"]:
-            raise Failure(f"复用组件 SHA256 不匹配：{path.name}")
+    def metadata(name):
+        path = directory / name
+        if path.is_symlink() or not path.is_file():
+            raise InvalidRelease(f"缓存缺少有效的 {name}。")
+        return read(path)
+
+    try:
+        files = metadata(RELEASE_MANIFEST)["files"]
+        if (not isinstance(files, list) or any(not isinstance(name, str) or
+                not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]*", name) for name in files)):
+            raise InvalidRelease("发布文件清单无效。")
+        required = {"hy2jieshu.py", "hy2jieshu.sh", "shared-components.json"} | MENU_FILES
+        required.update(name for _, sources, _ in COMPONENTS.values() for name in sources)
+        names = set(files)
+        if len(names) != len(files) or RELEASE_MANIFEST in names or not required <= names:
+            raise InvalidRelease("发布文件清单缺少必要文件或含有重复文件。")
+        index = metadata(".fingerprints.json")
+        if not isinstance(index, dict) or index.keys() != names | {RELEASE_MANIFEST}:
+            raise InvalidRelease("缓存索引未覆盖完整发布包。")
+        for name, sha in index.items():
+            path = directory / name
+            if path.is_symlink() or not path.is_file() or digest(path) != sha:
+                raise InvalidRelease(f"发布目录源码指纹不匹配：{name}")
+        for item in metadata("shared-components.json")["files"]:
+            if item["path"] in index and index[item["path"]] != item["sha256"]:
+                raise InvalidRelease(f"复用组件 SHA256 不匹配：{item['path']}")
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        raise InvalidRelease(f"无法核对发布缓存：{error}") from error
+
+
+def recover_release(argv):
+    # Already-installed older loaders only copied a fixed subset of the new
+    # archive. Fetch this exact commit's loader rather than using an incomplete
+    # or mismatched copy from that cache.
+    with tempfile.TemporaryDirectory(prefix="hy2jieshu-recover.") as temporary:
+        bootstrap = Path(temporary) / "hy2jieshu.sh"
+        run("curl", "--proto", "=https", "-fsSL", "--retry", "3", "--connect-timeout", "10", "--max-time", "45",
+            f"https://raw.githubusercontent.com/liucong552-art/hy2jieshu/{REF}/hy2jieshu.sh", "-o", bootstrap)
+        run("bash", bootstrap, "--ref", REF, *argv)
 
 
 def fingerprint(name):
@@ -388,9 +424,7 @@ def resume():
             return
     if not re.fullmatch(r"[a-f0-9]{40}", plan["ref"]):
         raise Failure("待办计划的固定版本无效。")
-    directory = RELEASES / plan["ref"]
-    verify_release(directory)
-    os.execv(sys.executable, [sys.executable, "-I", str(directory / "hy2jieshu.py"), "resume"])
+    script("hy2jieshu.sh", "--ref", plan["ref"], "resume")
 
 
 def parse(argv):
@@ -423,7 +457,14 @@ def main(argv=None):
         raise Failure("请使用 root 运行。")
     if SOURCE.parent != RELEASES or not re.fullmatch(r"[a-f0-9]{40}", REF):
         raise Failure("请使用 hy2jieshu.sh 下载并运行固定发布包。")
-    verify_release(SOURCE)
+    try:
+        verify_release(SOURCE)
+    except InvalidRelease as error:
+        if os.environ.get("HY2JIESHU_BOOTSTRAPPED_REF") == REF:
+            raise
+        print(f"{error} 正在从固定提交恢复发布缓存。", file=sys.stderr)
+        recover_release(sys.argv[1:] if argv is None else argv)
+        return
     args = parse(argv)
     if args.action == "setup":
         start(args.components, args)
