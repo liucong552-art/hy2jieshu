@@ -1,14 +1,17 @@
 #!/usr/bin/python3 -I
 """Install and manage a pinned HY2 deployment on a fresh VPS."""
 import argparse
+import base64
 from contextlib import contextmanager
 import fcntl
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
 import re
 import runpy
+import secrets
 import shlex
 import shutil
 import subprocess
@@ -27,6 +30,9 @@ DEFAULTS = Path("/etc/default/hy2-main")
 MAIN = HY2 / "main/main.env"
 VERSIONS = STATE / "versions.json"
 PENDING = STATE / "pending.json"
+WG_RECEIPT = STATE / "wg-receipt.json"
+NAT_INTENT = STATE / "nat-init.json"
+WGS = Path("/etc/wireguard")
 ENTRY = BIN / "hy2jieshu"
 PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 COMPONENTS = {
@@ -214,6 +220,136 @@ def host(value):
     return value
 
 
+def wg_host(value):
+    try:
+        return str(ipaddress.IPv4Address(value))
+    except ValueError:
+        try:
+            return host(value)
+        except Failure as error:
+            raise Failure("请输入有效的公网域名或 IPv4。") from error
+
+
+def wg_endpoint(value):
+    if value == "-":
+        return value
+    address, _, port = value.rpartition(":")
+    if not re.fullmatch(r"[0-9]{1,5}", port) or not 1 <= int(port) <= 65535:
+        raise Failure("请输入 NAT 公网域名或 IPv4:UDP 端口。")
+    return f"{wg_host(address)}:{int(port)}"
+
+
+def bootstrap_line(*args):
+    url = f"https://raw.githubusercontent.com/liucong552-art/hy2jieshu/{REF}/hy2jieshu.sh"
+    arguments = shlex.join(["--ref", REF, *map(str, args)])
+    return ('( set -e; umask 077; f=$(mktemp); trap \'rm -f -- "$f"\' EXIT; '
+            'if ! command -v curl >/dev/null || ! test -s /etc/ssl/certs/ca-certificates.crt; then '
+            'apt-get update && apt-get install -y ca-certificates curl; fi; '
+            f'curl --proto \'=https\' -fsSL --retry 3 {url} -o "$f"; bash "$f" {arguments} )')
+
+
+def vps_wg_state():
+    return read(WGS / "wg-nat.jieshu/state.json")
+
+
+def print_nat_line(plan):
+    key = vps_wg_state()["identity"]
+    options = plan["options"]
+    metadata = dict(line.split("=", 1) for line in (WGS / "wg-nat.env").read_text().splitlines() if "=" in line)
+    endpoint = "-" if options.get("active") else options["endpoint"]
+    args = ["enroll", plan["id"], key, endpoint, metadata["WG_PORT"]]
+    for flag in ("nat_endpoint", "nat_listen"):
+        if options.get(flag):
+            args.extend(("--" + flag.replace("_", "-"), options[flag]))
+    print(f"\n本机 WireGuard 公钥：{key}")
+    print(f"【第 1 次复制】请在 NAT 出口机以 root 完整执行下行。提交 {REF}")
+    print(bootstrap_line(*args), flush=True)
+    print("可现在离开本机。NAT 输出的下一行将完成回填，并续装所选组件。")
+
+
+def prepare_exit(listen):
+    pins = runpy.run_path(str(SOURCE / "hy2-wg.py"))
+    state = WGS / "wg-exit.jieshu/state.json"
+    shared = BIN / "jieshu-wg"
+    intent = read(NAT_INTENT)
+    if intent or not state.is_file():
+        expected = {"ref": REF, "listen": listen}
+        if intent and intent != expected:
+            raise Failure("NAT 首次初始化尚未完成，请原样重试最初的第 1 条命令。")
+        if not intent and any(os.path.lexists(WGS / path) for path in ("wg-exit.conf", "wg-exit.env", "wg-exit.jieshu")):
+            raise Failure("发现未由 jieshu-wg 管理的出口，请先核对现有配置。")
+        if shared.exists() and digest(shared) != pins["COORDINATOR_SHA"]:
+            raise Failure("本机已有其他版本的 WireGuard 协调器。")
+        save(NAT_INTENT, expected)
+        with tempfile.TemporaryDirectory(prefix="hy2-nat-enroll.") as directory:
+            source = Path(directory)
+            installer = source / "nat.sh"
+            run("curl", "--proto", "=https", "-fsSL", "--retry", "3", "--connect-timeout", "10", "--max-time", "45",
+                f"https://raw.githubusercontent.com/liucong552-art/jieshu/{pins['NAT_REF']}/nat.sh", "-o", installer)
+            if digest(installer) != pins["NAT_SHA"]:
+                raise Failure("NAT 安装器 SHA256 不匹配。")
+            shutil.copyfile(SOURCE / "wg-reconcile.py", source / "wg-reconcile.py")
+            run("bash", installer, "init", env={"WG_LISTEN_PORT": str(listen or ""),
+                                               "JIESHU_WG_REF": pins["NAT_REF"]}, timeout=240)
+    if not state.is_file() or not shared.is_file() or digest(shared) != pins["COORDINATOR_SHA"]:
+        raise Failure("未找到完整的受管 NAT 出口，或 WireGuard 协调器 SHA256 不匹配。")
+    NAT_INTENT.unlink(missing_ok=True)
+
+
+def enroll(args):
+    if not re.fullmatch(r"[a-f0-9]{24}", args.plan_id) or not re.fullmatch(r"[A-Za-z0-9+/]{43}=", args.vps_key):
+        raise Failure("安装计划编号或 VPS WireGuard 公钥无效。")
+    endpoint = "-" if args.endpoint == "-" else wg_host(args.endpoint)
+    nat_endpoint = wg_endpoint(args.nat_endpoint) if args.nat_endpoint not in (None, "", "-") else ""
+    if endpoint != "-" and nat_endpoint:
+        raise Failure("由 NAT 发起连接时只需 VPS 端点。")
+    for port in (args.port, args.nat_listen):
+        if port is not None and not 1 <= port <= 65535:
+            raise Failure("WireGuard UDP 端口超出范围。")
+    name = f"vps-{hashlib.sha256(args.vps_key.encode()).hexdigest()[:16]}" if endpoint == "-" else endpoint[:80]
+    with deployment_lock():
+        prepare_exit(args.nat_listen)
+        receipt = json.loads(run(BIN / "jieshu-wg", "add", "wg-exit", name, args.vps_key, "--enroll",
+                                 f"--endpoint={endpoint}", f"--port={args.port}",
+                                 env={"WG_NAT_ENDPOINT": nat_endpoint}, capture=True))
+    print(f"\nPeer 已登记，WG 地址 {receipt['address']}。")
+    print("【第 2 次复制】请在原 VPS 上以 root 完整执行下行。")
+    print(bootstrap_line("finish", args.plan_id, args.vps_key, receipt["key"], receipt["address"],
+                         receipt["endpoint"]), flush=True)
+
+
+def finish(args):
+    address = str(ipaddress.IPv4Interface(args.address))
+    endpoint = wg_endpoint(args.endpoint)
+    reply = dict(key=args.nat_key, address=address, endpoint=endpoint)
+    receipt = dict(ref=REF, id=args.plan_id, vps=args.vps_key, **reply)
+    with deployment_lock():
+        state = vps_wg_state()
+        if args.vps_key != state.get("identity"):
+            raise Failure("回填命令属于另一台 VPS。")
+        plan = read(PENDING)
+        if not plan:
+            gateway = state.get("peers", {}).get("gateway", {})
+            current = f"{gateway['host']}:{gateway['port']}" if gateway.get("host") else "-"
+            if (read(WG_RECEIPT) != receipt or
+                    (gateway.get("key"), state.get("address"), current) != (args.nat_key, address, endpoint)):
+                raise Failure("本机没有与该命令匹配的安装计划。")
+            print("此回填已完成，复查健康状态。")
+            run(BIN / "hy2-wg", "health", timeout=45)
+            return
+        if (plan["ref"], plan.get("id")) != (REF, args.plan_id) or "wg" in plan["remaining"]:
+            raise Failure("回填命令与本机待办计划不匹配。")
+        if plan.get("wait_wg"):
+            encoded = base64.b64encode(json.dumps(reply).encode()).decode("ascii")
+            run(BIN / "hy2-wg", "apply", args.vps_key, encoded, timeout=90)
+            save(WG_RECEIPT, receipt)
+            plan["wait_wg"] = False
+            save(PENDING, plan)
+        elif read(WG_RECEIPT) != receipt:
+            raise Failure("回填命令与已确认的网关不符。")
+        continue_plan(plan)
+
+
 def core_version(requested):
     if requested in ("", "latest"):
         with urllib.request.urlopen("https://api.github.com/repos/apernet/hysteria/releases/latest", timeout=15) as response:
@@ -335,6 +471,9 @@ def verify_installed(name, record):
 
 
 def continue_plan(plan):
+    if plan.get("wait_wg") and "wg" not in plan["remaining"]:
+        print_nat_line(plan)
+        return
     versions = read(VERSIONS)
     for name in plan["remaining"]:
         current = versions.get(name)
@@ -360,6 +499,9 @@ def continue_plan(plan):
         plan["remaining"] = plan["remaining"][1:]
         plan.pop("working", None)
         save(PENDING, plan)
+        if name == "wg" and plan.get("wait_wg"):
+            print_nat_line(plan)
+            return
     publish()
     PENDING.unlink()
     sync_directory(STATE)
@@ -380,11 +522,31 @@ def start(requested, args=None):
             else:
                 refuse_unmanaged(name)
         options = first_setup(args) if "hy2" in names and "hy2" not in versions else {}
-        if args and args.wg_port:
+        if getattr(args, "wg_port", None) is not None:
             if not 1 <= args.wg_port <= 65535:
                 raise Failure("WireGuard UDP 端口超出范围。")
             options["wg_port"] = args.wg_port
         plan = dict(ref=REF, remaining=[name for name in COMPONENTS if name in names], options=options)
+        if requested is not None and "wg" in names and not vps_wg_state().get("peers", {}).get("gateway"):
+            active = bool(getattr(args, "active", False))
+            endpoint = getattr(args, "endpoint", None)
+            nat_endpoint = getattr(args, "nat_endpoint", None)
+            nat_listen = getattr(args, "nat_listen", None)
+            if (active and endpoint) or (not active and nat_endpoint):
+                raise Failure("VPS 主动连接时配置 NAT 端点，NAT 主动连接时配置 VPS 端点。")
+            if nat_listen is not None and not 1 <= nat_listen <= 65535:
+                raise Failure("WireGuard UDP 端口超出范围。")
+            options.update(active=active)
+            if active:
+                options["nat_listen"] = nat_listen or 51820
+                if nat_endpoint not in (None, "", "-"):
+                    options["nat_endpoint"] = wg_endpoint(nat_endpoint)
+            else:
+                domain = options.get("domain") or runpy.run_path(str(SOURCE / "hy2-menu-data.py"))["fields"](MAIN).get("HY_DOMAIN")
+                options["endpoint"] = wg_host(endpoint or domain or "")
+                if nat_listen is not None:
+                    options["nat_listen"] = nat_listen
+            plan.update(id=secrets.token_hex(12), wait_wg=True)
         save(PENDING, plan)
         if not os.path.lexists(ENTRY):
             publish()
@@ -423,10 +585,14 @@ def status(render=None):
         else:
             print("尚未安装组件。")
     plan = read(PENDING)
-    if plan and render:
-        print(f"  有待续办计划  {plan['ref'][:12]}  可继续安装")
-    elif plan:
-        print(f"  待续办 {plan['ref']}   " + "、".join(plan["remaining"]))
+    if plan:
+        waiting = plan.get("wait_wg") and "wg" not in plan["remaining"]
+        if render:
+            phase = "等待 WG 回填" if waiting else "可继续安装"
+            print(f"  有待续办计划  {plan['ref'][:12]}  {phase}")
+        else:
+            detail = "等待 WG 回填" if waiting else "、".join(plan["remaining"])
+            print(f"  待续办 {plan['ref']}   {detail}")
 
 
 def resume():
@@ -471,6 +637,20 @@ def parse(argv):
     setup.add_argument("--key")
     setup.add_argument("--core-version")
     setup.add_argument("--wg-port", type=int)
+    setup.add_argument("--endpoint")
+    setup.add_argument("--active", action="store_true")
+    setup.add_argument("--nat-endpoint")
+    setup.add_argument("--nat-listen", type=int)
+    registration = commands.add_parser("enroll", help=argparse.SUPPRESS)
+    registration.add_argument("plan_id")
+    registration.add_argument("vps_key")
+    registration.add_argument("endpoint")
+    registration.add_argument("port", type=int)
+    registration.add_argument("--nat-endpoint")
+    registration.add_argument("--nat-listen", type=int)
+    callback = commands.add_parser("finish", help=argparse.SUPPRESS)
+    for field in ("plan_id", "vps_key", "nat_key", "address", "endpoint"):
+        callback.add_argument(field)
     commands.add_parser("status")
     commands.add_parser("resume")
     update = commands.add_parser("update")
@@ -501,6 +681,10 @@ def main(argv=None):
     args = parse(argv)
     if args.action == "setup":
         start(args.components, args)
+    elif args.action == "enroll":
+        enroll(args)
+    elif args.action == "finish":
+        finish(args)
     elif args.action == "status":
         status()
     elif args.action == "resume":

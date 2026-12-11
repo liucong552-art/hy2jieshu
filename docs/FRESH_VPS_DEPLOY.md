@@ -17,9 +17,11 @@ bash hy2jieshu.sh --ref "$FULL_COMMIT_SHA" setup hy2 wg traffic guard abuse port
 
 ## WireGuard 双端登记
 
-1. 在 HY2 VPS 选「WG 出口管理 → 双端登记」，填写 NAT 上唯一的 Peer 名称。被动模式需要 VPS 公网地址，NAT 向 VPS 的 UDP/51820 发起连接。主动模式可指定 NAT 的公网地址和 UDP 端口，已有 NAT 接口需要配置固定监听端口。
+1. 在 VPS 选择「HY2 + WG-NAT」。安装到 WireGuard 时会显示本机公钥和第 1 条完整命令，并等待回填。标准方式由 NAT 向 HY2 域名的 UDP/51820 发起连接。
 2. 在 NAT 出口机执行第 1 条命令。全新的出口使用冻结版 jieshu 初始化 `wg-exit`。已运行相同冻结版的出口直接在线登记 Peer。两者都按公钥分配唯一地址并输出回填命令。
-3. 把第 2 条命令复制回 HY2 VPS。回填核验 VPS 公钥和现有网关身份，并检查握手、OIF 策略和 IPv4 出口。
+3. 把第 2 条完整命令复制回原 VPS。回填核验安装计划和本机公钥，检查握手、OIF 策略及 IPv4 出口，然后续装所选组件。需要重新显示第 1 条命令时，运行 `hy2jieshu resume`。
+
+「高级 WG-NAT 部署」可自定义 VPS 的 WG UDP 端口。由 NAT 发起时可填写独立的 VPS WG 地址，留空沿用 HY2 域名。由 VPS 发起时可指定新 NAT 的固定监听端口及公网映射，留空公网映射时由 NAT 检测。已有 NAT 接口需事先有固定监听端口。安装完成后仍可从「WG 出口管理 → 双端登记」获取登记命令。
 
 NAT 机使用 `jieshu-wg status wg-exit` 查询 Peer，用 `jieshu-wg --help` 查看操作。删除时使用 `jieshu-wg delete wg-exit PEER --expect-key PUBLIC_KEY` 明确指定对象。已有 VLESS VPS 和 HY2 VPS 可各占一个 Peer，共用这个出口。NAT 管理命令详见 [冻结版 jieshu WG 文档](https://github.com/liucong552-art/jieshu/blob/bccc7a5d1f624aa93ec957ef7b63476d7be7e119/docs/wg-nat-recovery.md)。
 

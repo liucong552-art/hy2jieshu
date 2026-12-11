@@ -113,16 +113,27 @@ def install_role(api, role):
     selected = select_modules(api, (), extras)
     if selected is None or not (selected or required):
         return
-    wg_port = None
+    options = {}
     if role == "advanced":
         if api.installed("wg"):
             raise api.Failure("高级部署只用于首次接入。现有接口可从 WG 出口管理查看与维护。")
         value = integer(api, "VPS WG 端口（默认 51820）", 1, 65535, optional=True)
-        wg_port = int(value) if value else None
+        if value:
+            options["wg_port"] = int(value)
+        options["active"] = confirm("启用 VPS 主动连接？")
+        if options["active"]:
+            options["nat_listen"] = int(integer(api, "新 NAT 固定监听端口", 1, 65535, default="51820"))
+            endpoint = field("NAT 公网域名或 IPv4:UDP 端口（留空由 NAT 自动检测）")
+            if endpoint:
+                options["nat_endpoint"] = api.wg_endpoint(endpoint)
+        else:
+            endpoint = field("VPS WG 域名或 IPv4（留空沿用 HY2 域名）")
+            if endpoint:
+                options["endpoint"] = api.wg_host(endpoint)
     choices = set(required) | selected
     print("选定：" + "、".join(api.COMPONENTS[name][0] for name in api.COMPONENTS if name in choices))
     api.start(choices, argparse.Namespace(domain=None, core_version=None, tls=None, email=None,
-                                          cert=None, key=None, wg_port=wg_port))
+                                          cert=None, key=None, **options))
     return False
 
 
@@ -955,13 +966,19 @@ def wg_action(api, views, interface, action):
     elif action == "health":
         api.run("hy2-wg", "health", timeout=45)
     elif action == "pair":
+        if api.read(api.PENDING).get("wait_wg"):
+            api.resume()
+            return
         name = field("NAT Peer 名称（须唯一）")
         mode = choose("连接模式", [("NAT 发起", "nat"), ("VPS 发起", "vps")])
         if mode is None:
             return
         flag, label = (("--endpoint", "VPS 公网 IPv4 或域名") if mode == "nat" else
                        ("--nat-endpoint", "NAT 公网域名或 IPv4:UDP 端口（留空由 NAT 自动检测）"))
-        endpoint = field(label)
+        default = fields(api.MAIN).get("HY_DOMAIN", "") if mode == "nat" else ""
+        endpoint = field(label, default)
+        if mode == "nat" and not endpoint:
+            raise api.Failure("请输入 VPS 公网 IPv4 或域名。")
         api.run("hy2-wg", "pair", name, *([flag, endpoint] if endpoint else []))
 
 
