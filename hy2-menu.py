@@ -1,6 +1,7 @@
 """Chinese menu from jieshu bccc7a5d1f624aa93ec957ef7b63476d7be7e119 with HY2 commands."""
 import argparse
 import base64
+from collections import Counter
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, localcontext
@@ -330,10 +331,12 @@ def renew(api, node, seconds):
     print("续期完成，原配额周期、连接地址和凭据继续有效。")
 
 
-def node_policy(api, node, *arguments, remove=False):
+def node_policy(api, node, *arguments, remove=False, landing=None):
     p = node["port"]
     with node_lock():
         current = DATA["check_hy2_identity"](api, node)
+        if landing is not None and current.get("LANDING") != landing:
+            raise api.Failure("节点类型已变化，请重新选择。")
         if not node["main"] and (DATA["integer"](current.get("EXPIRE_EPOCH")) or 0) <= int(time.time()):
             raise api.Failure("节点已到期，请等待自动清理。")
         owner = current.get("PORTBW_OWNER")
@@ -367,15 +370,16 @@ def access_target(api, port, node=None):
     return (matches[0], True) if matches else (None, False)
 
 
-def owned_command(api, node, *args, env=None):
+def owned_command(api, node, *args, env=None, landing=None):
     if args[0] == "portbw" and Path("/usr/local/sbin/portbw").resolve() == Path("/usr/local/lib/portbw/portbw.py"):
         raise api.Failure("旧版常驻 portbw 只支持独立端口策略，请使用其独立命令管理。")
     if node["kind"] == "hy2":
-        node_policy(api, node, *args[1:], remove=args[1] == "del")
+        node_policy(api, node, *args[1:], remove=args[1] == "del", landing=landing)
     else:
-        if not node.get("instance"):
+        instance = node.get("instance")
+        if not isinstance(instance, str) or not re.fullmatch(r"[0-9a-f]{32}", instance):
             raise api.Failure("无法确认所选节点实例。")
-        api.run(POLICY, "manage", node["port"], node["instance"], *args, env=env)
+        api.run(POLICY, "manage", node["port"], instance, *args, env=env)
 
 
 def independent_limit(api, port, *args):
@@ -539,10 +543,22 @@ def live_limit(api, port, view):
         print()
 
 
+BATCH_LIMIT_TYPES = {"wg": " WG-NAT 临时节点", "hy2": "普通 HY2 临时节点", "socks5": " SOCKS5 节点"}
+
+
 def batch_limit(api):
-    submenu(api, "批量端口限速", [("为 WG-NAT 临时节点设置自动限速", "wg"),
-                                  ("解除本机全部 portbw 限速", "clear")],
-            lambda action: batch_limit_action(api, action))
+    while True:
+        print("\n—— 批量端口限速 ——")
+        for number, name in enumerate(BATCH_LIMIT_TYPES.values(), 1):
+            print(f"  {number}. 为全部{name}设置自动限速")
+        print("  4. 解除本机全部 portbw 限速\n  5. 返回")
+        action = choose_number([*BATCH_LIMIT_TYPES, "clear", None])
+        if action is None:
+            return
+        try:
+            batch_limit_action(api, action)
+        except (api.Failure, ValueError, OSError, subprocess.SubprocessError) as error:
+            print(f"未完成：{error}")
 
 
 def batch_limit_action(api, action):
@@ -550,25 +566,32 @@ def batch_limit_action(api, action):
         if confirm("解除本机所有 portbw 限速（包括独立策略）？"):
             api.script("portbw-install.sh", "clear")
         return
-    targets = [n for label, n in node_rows(api, "hy2") if label.startswith("WG-NAT · ")]
+    landing = {"wg": "nat", "hy2": "local"}.get(action)
+    nodes = [node for _, node in node_rows(api)]
+    targets = [node for node in nodes if not node["main"] and (
+        node["kind"] == "socks5" if action == "socks5" else
+        node["kind"] == "hy2" and node["meta"].get("LANDING") == landing
+    )]
     protected = {22, 443}
     connection = os.environ.get("SSH_CONNECTION", "").split()
     if len(connection) == 4 and connection[-1].isdigit():
         protected.add(int(connection[-1]))
     ports = [int(n["port"]) for n in targets]
-    if protected.intersection(ports) or len(set(ports)) != len(ports):
+    port_counts = Counter(int(node["port"]) for node in nodes)
+    if protected.intersection(ports) or any(port_counts[port] > 1 for port in ports):
         raise api.Failure("此批次含受保护端口或重复端口，未应用。")
     if not targets:
-        print("没有可选的 WG-NAT 临时节点。")
+        print(f"没有可选的{BATCH_LIMIT_TYPES[action]}。")
         return
     options = auto_limit_options(api, after="60s")
     if options is None or not confirm("为以下端口设置自动限速并重设其限速状态？"
                                           + "、".join(map(str, sorted(ports)))):
         return
+    args = auto_limit_args(options)
     applied = 0
     for n in targets:
         try:
-            owned_command(api, n, "portbw", "auto", "set", n["port"], *auto_limit_args(options))
+            owned_command(api, n, "portbw", "auto", "set", n["port"], *args, landing=landing)
             applied += 1
         except (api.Failure, OSError, subprocess.SubprocessError) as error:
             print(f"端口 {n['port']} 未更新：{error}")
