@@ -376,7 +376,7 @@ def owned_command(api, node, *args, env=None, landing=None):
     if node["kind"] == "hy2":
         node_policy(api, node, *args[1:], remove=args[1] == "del", landing=landing)
     else:
-        if not node.get("instance"):
+        if not re.fullmatch(r"[0-9a-f]{32}", node.get("instance") or ""):
             raise api.Failure("无法确认所选节点实例。")
         api.run(POLICY, "manage", node["port"], node["instance"], *args, env=env)
 

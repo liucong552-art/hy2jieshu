@@ -307,13 +307,15 @@ class MenuTests(unittest.TestCase):
     def test_batch_limit_rechecks_hy2_kind_under_lock_and_requires_socks_identity(self):
         app = api("portbw", "socks5")
         hy2 = node("HY2", 52101, meta={"LANDING": "local"})
-        socks = node("SOCKS5", 52102, instance=None)
-        with patch.dict(MENU, {"node_lock": nullcontext, "node_rows": Mock(return_value=[("HY2", hy2), ("SOCKS5", socks)])}), patch.dict(
+        socks_nodes = [node("SOCKS5", 52102, instance=None), node("SOCKS5", 52103, instance="-")]
+        rows = [("HY2", hy2), *(("SOCKS5", socks) for socks in socks_nodes)]
+        with patch.dict(MENU, {"node_lock": nullcontext, "node_rows": Mock(return_value=rows)}), patch.dict(
             DATA, {"check_hy2_identity": Mock(return_value={"LANDING": "nat", "EXPIRE_EPOCH": "2147483647"})},
         ):
             output, _ = self.simulate(lambda: MENU["batch_limit"](app), ["2", "1", "y", "3", "1", "y", "5"])
         self.assertIn("端口 52101 未更新：节点类型已变化，请重新选择。", output)
         self.assertIn("端口 52102 未更新：无法确认所选节点实例。", output)
+        self.assertIn("端口 52103 未更新：无法确认所选节点实例。", output)
         app.run.assert_not_called()
 
     def test_reset_view_includes_reference_headers_and_states(self):
