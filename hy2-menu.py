@@ -376,9 +376,10 @@ def owned_command(api, node, *args, env=None, landing=None):
     if node["kind"] == "hy2":
         node_policy(api, node, *args[1:], remove=args[1] == "del", landing=landing)
     else:
-        if not re.fullmatch(r"[0-9a-f]{32}", node.get("instance") or ""):
+        instance = node.get("instance")
+        if not isinstance(instance, str) or not re.fullmatch(r"[0-9a-f]{32}", instance):
             raise api.Failure("无法确认所选节点实例。")
-        api.run(POLICY, "manage", node["port"], node["instance"], *args, env=env)
+        api.run(POLICY, "manage", node["port"], instance, *args, env=env)
 
 
 def independent_limit(api, port, *args):
