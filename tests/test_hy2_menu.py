@@ -262,7 +262,7 @@ class MenuTests(unittest.TestCase):
                                             ["1", "1", "y", "2", "1", "y", "3", "1", "y", "5"])
         self.assertEqual(labels(output.split("自动限速参数", 1)[0], "批量端口限速"), [
             "为全部 WG-NAT 临时节点设置自动限速", "为全部普通 HY2 临时节点设置自动限速",
-            "为全部 SOCKS5 节点设置自动限速", "解除本机全部 portbw 限速", "返回",
+            "为全部 SOCKS5 节点设置自动限速", "解除本机全部端口限速", "返回",
         ])
         self.assertEqual(apply.call_args_list, [
             call(app, nodes[index][1], "portbw", "auto", "set", str(port), *expected, landing=landing)
@@ -277,11 +277,12 @@ class MenuTests(unittest.TestCase):
         nodes = [("SOCKS5", node("SOCKS5", 52101)), ("SOCKS5", node("SOCKS5", 52102))]
         apply = Mock(side_effect=[CommandError("端口已有独立限速"), None])
         with patch.dict(MENU, {"node_rows": Mock(return_value=nodes), "owned_command": apply}):
-            output, _ = self.simulate(lambda: MENU["batch_limit"](app), [
+            output, prompts = self.simulate(lambda: MENU["batch_limit"](app), [
                 "2", "3", "1", "n", "3", "2", "8", "9", "85", "5s", "2", "3", "20s", "7s", "y",
                 "4", "n", "4", "y", "0",
             ])
         self.assertIn("没有可选的普通 HY2 临时节点。", output)
+        self.assertEqual(prompts.count("确定解除本机全部端口限速（包括节点专属限速和独立限速）？ [y/N] "), 2)
         self.assertIn("端口 52101 未更新：端口已有独立限速", output)
         self.assertIn("已更新 1 个端口，未更新 1 个。", output)
         self.assertEqual(apply.call_count, 2)
