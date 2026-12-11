@@ -2,6 +2,7 @@
 import argparse
 import base64
 from contextlib import contextmanager, nullcontext
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, localcontext
 import fcntl
 import ipaddress
@@ -12,6 +13,7 @@ import re
 import runpy
 import secrets
 import subprocess
+import sys
 import time
 
 
@@ -279,7 +281,9 @@ def create_selected_node(api, path, templates, selected):
 
 @contextmanager
 def node_lock(name="temp"):
-    fd = os.open(f"/run/hy2/{name}.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    directory = Path("/run/hy2")
+    directory.mkdir(mode=0o755, exist_ok=True)
+    fd = os.open(directory / f"{name}.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         yield
@@ -330,6 +334,8 @@ def node_policy(api, node, *arguments, remove=False):
     p = node["port"]
     with node_lock():
         current = DATA["check_hy2_identity"](api, node)
+        if not node["main"] and (DATA["integer"](current.get("EXPIRE_EPOCH")) or 0) <= int(time.time()):
+            raise api.Failure("节点已到期，请等待自动清理。")
         owner = current.get("PORTBW_OWNER")
         if remove:
             args = ("delete-owned", p, owner) if owner else ()
@@ -370,6 +376,15 @@ def owned_command(api, node, *args, env=None):
         if not node.get("instance"):
             raise api.Failure("无法确认所选节点实例。")
         api.run(POLICY, "manage", node["port"], node["instance"], *args, env=env)
+
+
+def independent_limit(api, port, *args):
+    # Keep the HY2 creation lock while the shared helper checks SOCKS5 and
+    # executes the command under its port lock.
+    with node_lock():
+        if any(n["port"] == port for n in DATA["hy2_records"](api)):
+            raise api.Failure("端口对应的节点实例已变更，请重新选择。")
+        api.run(sys.executable, "-I", SOURCE / "jieshu-portstate.py", "manage", port, "-", *args)
 
 
 def firewall(api, selected_port=None, *, node=None):
@@ -494,12 +509,22 @@ def limit_history(api, port=None):
 
 
 def limit_history_query(api, port, scope):
-    args = ["journalctl", "--no-pager", "-u", "portbw-tbf.service", "-o", "short-iso"]
+    args = ["journalctl", "--no-pager", "-u", "portbw-tbf.service", "-o", "json", "--output-fields=MESSAGE"]
     if scope == "recent":
         args.append("--since=24 hours ago")
-    if port:
-        args.append(f"--grep=^{port} (up|down):")
-    api.run(*args, env={"TZ": "Asia/Shanghai"}, check=False)
+    log = api.run(*args, capture=True, env={"TZ": "Asia/Shanghai"})
+    event = re.compile(rf"^{port or '[0-9]{1,5}'} (?:up|down): ")
+    beijing = timezone(timedelta(hours=8))
+    found = False
+    for line in log.splitlines():
+        entry = json.loads(line)
+        message = entry.get("MESSAGE")
+        if isinstance(message, str) and event.match(message):
+            timestamp = datetime.fromtimestamp(int(entry["__REALTIME_TIMESTAMP"]) / 1_000_000, beijing)
+            print(f"{timestamp.isoformat(timespec='seconds')} {message}")
+            found = True
+    if not found:
+        print("暂无限速历史记录。")
 
 
 def live_limit(api, port, view):
@@ -596,16 +621,14 @@ def limit_action(api, action, selected_port, node):
             if options is None:
                 return
             args = ["portbw", "auto", "set", p, *auto_limit_args(options)]
-        if target:
-            owned_command(api, target, *args)
-        else:
-            api.run(*args)
     elif confirm(f"调整端口 {p} 的限速？"):
         args = ["portbw", "auto", "off", p] if action == "off" else ["portbw", "del", p]
-        if target:
-            owned_command(api, target, *args)
-        else:
-            api.run(*args)
+    else:
+        return
+    if target:
+        owned_command(api, target, *args)
+    else:
+        independent_limit(api, p, *args)
 
 
 def find_port(api, value, rows=None):

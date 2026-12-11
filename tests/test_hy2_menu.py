@@ -2,6 +2,7 @@
 from contextlib import nullcontext, redirect_stdout
 import hashlib
 import inspect
+import json
 from io import StringIO
 from pathlib import Path
 import re
@@ -255,6 +256,7 @@ class MenuTests(unittest.TestCase):
 
     def test_live_limit_returns_on_ctrl_c_and_history_scope_returns_to_limit(self):
         app = api("portbw")
+        app.run.return_value = ""
         view = Mock(return_value=True)
         clock = SimpleNamespace(strftime=lambda _: "12:00:00", sleep=Mock(side_effect=KeyboardInterrupt))
         with patch.dict(MENU, {"VIEWS": {"limit_view": view}, "time": clock}):
@@ -264,6 +266,45 @@ class MenuTests(unittest.TestCase):
         self.assertEqual(view.call_args_list, [call(app, "41037", detailed=True)] * 2)
         self.assertIn("--since=24 hours ago", app.run.call_args_list[0].args)
         self.assertNotIn("--since=24 hours ago", app.run.call_args_list[1].args)
+
+    def test_limit_history_displays_only_current_scope_business_events(self):
+        app = api("portbw")
+        messages = ["Started portbw-tbf.service", "41037 down: 自动降速 3 Mbps",
+                    "41037 down: 恢复基础速度 8 Mbps", "41038 up: 内核队列无法应用"]
+        app.run.return_value = "\n".join(json.dumps({"MESSAGE": message, "__REALTIME_TIMESTAMP": "1767225600000000"})
+                                         for message in messages)
+        for port in (None, "41037"):
+            for scope in ("recent", "all"):
+                with self.subTest(port=port, scope=scope):
+                    out = StringIO()
+                    with redirect_stdout(out):
+                        MENU["limit_history_query"](app, port, scope)
+                    expected = messages[1:3] if port else messages[1:]
+                    self.assertEqual(out.getvalue().splitlines(),
+                                     [f"2026-01-01T08:00:00+08:00 {message}" for message in expected])
+        app.run.side_effect = CommandError("journalctl failed")
+        with self.assertRaisesRegex(CommandError, "journalctl failed"):
+            MENU["limit_history_query"](app, None, "all")
+
+    def test_independent_limit_rechecks_hy2_then_uses_shared_port_lock(self):
+        app = api("portbw")
+        p = "41037"
+        records = Mock(side_effect=[[node("HY2", p)], []])
+        with patch.dict(MENU, {"node_lock": nullcontext}), patch.dict(DATA, {"hy2_records": records}):
+            with self.assertRaisesRegex(CommandError, "实例已变更"):
+                MENU["independent_limit"](app, p, "portbw", "up", p, "8")
+            app.run.assert_not_called()
+            MENU["independent_limit"](app, p, "portbw", "up", p, "8")
+        self.assertEqual(app.run.call_args.args[3:], ("manage", p, "-", "portbw", "up", p, "8"))
+
+    def test_expired_hy2_cannot_change_its_portbw_policy(self):
+        app = api("portbw")
+        with patch.dict(MENU, {"node_lock": nullcontext}), patch.dict(DATA, {
+            "check_hy2_identity": Mock(return_value={"EXPIRE_EPOCH": "1", "PORTBW_OWNER": INSTANCE}),
+        }):
+            with self.assertRaisesRegex(CommandError, "已到期"):
+                MENU["node_policy"](app, node("WG-NAT", 41037), "up", "41037", "8")
+        app.run.assert_not_called()
 
     def test_history_uses_original_instance_and_no_overwrite_guard(self):
         app = api("socks5")
