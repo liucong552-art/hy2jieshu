@@ -209,7 +209,7 @@ WantedBy=timers.target
         guard()
         systemctl("enable", "--now", f"wg-quick@{IFACE}.service",
                   f"wg-nat-guard@{IFACE}.timer", f"jieshu-wg-reconcile@{IFACE}.timer")
-        print(f"WireGuard {IFACE} 在线，使用 hy2jieshu wg pair 获取双端登记命令。")
+        print(f"WireGuard {IFACE} 在线。")
 
 
 def health(timeout=15):
@@ -251,6 +251,8 @@ def enrollment_command(args):
     enroll = shlex.join([str(SHARED), "add", "wg-exit", args.name, state["identity"], "--enroll",
                          f"--endpoint={endpoint}", "--port", metadata()["WG_PORT"]])
     base = f"https://raw.githubusercontent.com/liucong552-art/jieshu/{NAT_REF}"
+    print(f"\n本机 WireGuard 公钥：{state['identity']}")
+    print("【第 1 次复制】请在 NAT 出口机以 root 完整执行下行。")
     print(
         "( set -eu; umask 077; if ! test -f /etc/wireguard/wg-exit.jieshu/state.json; then "
         'd=$(mktemp -d); trap \'rm -rf -- "$d"\' EXIT; '
@@ -260,6 +262,7 @@ def enrollment_command(args):
         f'WG_LISTEN_PORT=51821 JIESHU_WG_REF={NAT_REF} bash "$d/nat.sh" init; fi; '
         f'printf "%s  %s\\n" {COORDINATOR_SHA} {SHARED} | sha256sum -c; '
         f'receipt=$(WG_NAT_ENDPOINT={shlex.quote(nat_endpoint)} {enroll}); '
+        'printf "%s\\n" "【第 2 次复制】请在原 VPS 上以 root 完整执行下行。"; '
         f'printf "hy2jieshu wg apply %s %s\\n" {shlex.quote(state["identity"])} '
         '"$(printf "%s" "$receipt" | base64 -w0)" )')
 
