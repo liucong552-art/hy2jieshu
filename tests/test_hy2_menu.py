@@ -245,6 +245,77 @@ class MenuTests(unittest.TestCase):
                 self.assertEqual(prompts, ["请选择: "])
         app.run.assert_not_called()
 
+    def test_batch_limit_classifies_instance_targets_and_uses_local_socks_port(self):
+        app = api("portbw", "socks5")
+        nodes = [
+            ("WG-NAT · display text", node("HY2", 52101, meta={"LANDING": "local"})),
+            ("HY2 · display text", node("WG-NAT", 52102, meta={"LANDING": "nat"})),
+            ("SOCKS5", node("SOCKS5", 52103, public="62103")),
+            ("Main", node("HY2", 443, main=True, meta={"LANDING": "local"})),
+            ("Unknown type", node("HY2", 52104, meta={"LANDING": "unknown"})),
+        ]
+        apply = Mock()
+        expected = ("--up", "40", "--down", "40", "--trigger", "100", "--after", "60s",
+                    "--auto-up", "18", "--auto-down", "18", "--hold", "120s", "--cooldown", "0s")
+        with patch.dict(MENU, {"node_rows": Mock(return_value=nodes), "owned_command": apply}):
+            output, prompts = self.simulate(lambda: MENU["batch_limit"](app),
+                                            ["1", "1", "y", "2", "1", "y", "3", "1", "y", "5"])
+        self.assertEqual(labels(output.split("自动限速参数", 1)[0], "批量端口限速"), [
+            "为全部 WG-NAT 临时节点设置自动限速", "为全部普通 HY2 临时节点设置自动限速",
+            "为全部 SOCKS5 节点设置自动限速", "解除本机全部 portbw 限速", "返回",
+        ])
+        self.assertEqual(apply.call_args_list, [
+            call(app, nodes[index][1], "portbw", "auto", "set", str(port), *expected, landing=landing)
+            for index, port, landing in ((1, 52102, "nat"), (0, 52101, "local"), (2, 52103, None))
+        ])
+        self.assertEqual(output.count("已更新 1 个端口，未更新 0 个。"), 3)
+        confirmations = [prompt for prompt in prompts if "以下端口" in prompt]
+        self.assertEqual([re.search(r"\d+", prompt)[0] for prompt in confirmations], ["52102", "52101", "52103"])
+
+    def test_batch_limit_custom_cancel_empty_and_partial_failure(self):
+        app = api("portbw", "socks5")
+        nodes = [("SOCKS5", node("SOCKS5", 52101)), ("SOCKS5", node("SOCKS5", 52102))]
+        apply = Mock(side_effect=[CommandError("端口已有独立限速"), None])
+        with patch.dict(MENU, {"node_rows": Mock(return_value=nodes), "owned_command": apply}):
+            output, _ = self.simulate(lambda: MENU["batch_limit"](app), [
+                "2", "3", "1", "n", "3", "2", "8", "9", "85", "5s", "2", "3", "20s", "7s", "y",
+                "4", "n", "4", "y", "0",
+            ])
+        self.assertIn("没有可选的普通 HY2 临时节点。", output)
+        self.assertIn("端口 52101 未更新：端口已有独立限速", output)
+        self.assertIn("已更新 1 个端口，未更新 1 个。", output)
+        self.assertEqual(apply.call_count, 2)
+        for request, (_, target) in zip(apply.call_args_list, nodes, strict=True):
+            self.assertEqual(request.args, (app, target, "portbw", "auto", "set", target["port"],
+                "--up", "8", "--down", "9", "--trigger", "85", "--after", "5s", "--auto-up", "2",
+                "--auto-down", "3", "--hold", "20s", "--cooldown", "7s"))
+        app.script.assert_called_once_with("portbw-install.sh", "clear")
+
+    def test_batch_limit_rejects_ssh_protected_and_cross_type_duplicate_ports(self):
+        app = api("portbw", "socks5")
+        apply = Mock()
+        for port, other in (("22", []), ("443", []), ("52100", []),
+                            ("52101", [("SOCKS5", node("SOCKS5", "52101"))])):
+            nodes = [("HY2", node("HY2", port, meta={"LANDING": "local"})), *other]
+            with self.subTest(port=port), patch.dict("os.environ", {"SSH_CONNECTION": "1 2 3 52100"}), patch.dict(
+                MENU, {"node_rows": Mock(return_value=nodes), "owned_command": apply},
+            ):
+                output, _ = self.simulate(lambda: MENU["batch_limit"](app), ["2", "5"])
+                self.assertIn("此批次含受保护端口或重复端口，未应用。", output)
+        apply.assert_not_called()
+
+    def test_batch_limit_rechecks_hy2_kind_under_lock_and_requires_socks_identity(self):
+        app = api("portbw", "socks5")
+        hy2 = node("HY2", 52101, meta={"LANDING": "local"})
+        socks = node("SOCKS5", 52102, instance=None)
+        with patch.dict(MENU, {"node_lock": nullcontext, "node_rows": Mock(return_value=[("HY2", hy2), ("SOCKS5", socks)])}), patch.dict(
+            DATA, {"check_hy2_identity": Mock(return_value={"LANDING": "nat", "EXPIRE_EPOCH": "2147483647"})},
+        ):
+            output, _ = self.simulate(lambda: MENU["batch_limit"](app), ["2", "1", "y", "3", "1", "y", "5"])
+        self.assertIn("端口 52101 未更新：节点类型已变化，请重新选择。", output)
+        self.assertIn("端口 52102 未更新：无法确认所选节点实例。", output)
+        app.run.assert_not_called()
+
     def test_reset_view_includes_reference_headers_and_states(self):
         rows = [dict(port="443", label="HY2", quota=None, pending=False, created=None, expires=None,
                      deleting=False, interval=0, reset=0)]
