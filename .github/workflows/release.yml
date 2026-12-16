@@ -20,3 +20,13 @@ jobs:
         run: python3 scripts/check_socks5_bundle.py
       - name: HY2 unit and generated Bash syntax tests
         run: python3 tests/run_hy2_checks.py
+      - name: Real UDP quota enforcement and nft failure recovery (root, isolated netns)
+        run: |
+          set -euo pipefail
+          if ! command -v nft >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y nftables
+          fi
+          sudo python3 -B -m unittest discover -s tests -p test_quota_keepcycle.py -k test_real_quota_and_rebuild_failure -v 2>&1 | tee "$RUNNER_TEMP/keepcycle.log"
+          grep -E '^Ran 1 test in ' "$RUNNER_TEMP/keepcycle.log"
+          grep -Fx 'OK' "$RUNNER_TEMP/keepcycle.log"

@@ -83,6 +83,31 @@ class KeepCycleTest(unittest.TestCase):
 KERNEL_CASE = r'''
 set -eu
 source usr/local/lib/hy2/quota-lib.sh
+ip link set lo up
+probe_udp() {
+  python3 - "$port" "$1" <<'PY'
+import socket, sys
+port, expected = int(sys.argv[1]), sys.argv[2]
+for incoming in (True, False):
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as tx, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as rx:
+        rx.bind(("127.0.0.1", port if incoming else 0))
+        tx.bind(("127.0.0.1", 0 if incoming else port))
+        rx.settimeout(0.3)
+        try:
+            tx.sendto(b"quota", rx.getsockname())
+        except PermissionError:
+            # Local nft OUTPUT drops can synchronously return EPERM.
+            if incoming or expected != "blocked":
+                raise
+        try:
+            data = rx.recv(16)
+        except TimeoutError:
+            assert expected == "blocked", "unexpected UDP loss"
+        else:
+            assert expected == "open" and data == b"quota", "unexpected UDP delivery"
+print("UDP input/output", expected)
+PY
+}
 hy2_ensure_runtime_dirs
 port=43123
 now=$(date +%s)
@@ -93,11 +118,14 @@ total=$((60*1024**3))
 hy2_write_meta "$m" TAG=$tag CREATE_EPOCH=$now EXPIRE_EPOCH=$((now+7200)) DURATION_SECONDS=7200 PORT=$port PQ_LIMIT_BYTES=$total
 hy2_pq_add_managed_port "$port" "$total" temp "$tag" 7200 "$((now+7200))"
 hy2_pq_unlock
+probe_udp open
 if HY2_EXPECT_INSTANCE=stale bash keep $port 0 --remaining; then exit 1; fi
 bash keep $port 0.0 --remaining
 test "$(hy2_pq_state $port)" = exhausted
+probe_udp blocked
 bash keep $port 11.63 --remaining
 test "$(hy2_pq_snapshot $port)" = "active|$total|51936892027|12487617413"
+probe_udp open
 hy2_meta_upsert "$q" RESET_INTERVAL_SECONDS 3600
 hy2_meta_upsert "$q" NEXT_RESET_EPOCH "$now"
 if bash keep $port 5 --remaining; then exit 1; fi
@@ -116,9 +144,14 @@ EOF
 chmod +x nft
 if PATH="$PWD:$PATH" bash keep $port 5 --remaining; then exit 1; fi
 test "$(hy2_meta_get "$q" REBUILD_PENDING)" = 1
+probe_udp blocked
+if bash keep $port 1 --remaining; then exit 1; fi
+test "$(hy2_meta_get "$q" LIMIT_BYTES)" = 5368709120
 hy2_pq_save_one "$q"
 test "$(hy2_meta_get "$q" REBUILD_PENDING)" = 0
 test "$(hy2_pq_state $port)" = active
+test "$(hy2_pq_snapshot $port)" = "active|$total|59055800320|5368709120"
+probe_udp open
 '''
 
 
