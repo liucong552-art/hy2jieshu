@@ -1,16 +1,16 @@
 {
   "repository": "https://github.com/liucong552-art/jieshu",
-  "commit": "df291e0794354e0759e1fbc9257bf419ca43d1eb",
+  "commit": "19cd6660f1247730cb973e015d9c6abb55118513",
   "files": [
     {
       "path": "socks5.py",
-      "sha256": "9273df97124a8d636d5b64578ff5208c73adf377d84d3ab208f759f26ae63faf",
-      "git_blob": "266859d28a7105ddc87e92c42b1bb72a18f3fe1b"
+      "sha256": "6bf45a904a314219c510c4352af6b25164005650151255889471a0fe0f548efd",
+      "git_blob": "44db4879b898af3fcf1530198a33a07554ac2d14"
     },
     {
       "path": "socks5-install.sh",
-      "sha256": "480ba06ac72bb278d82b26b9de7077710c2bb437f215ff187b0f32584b28b5a5",
-      "git_blob": "c3c7c47f554a26f32288094603b69f47650ab627"
+      "sha256": "f6f93ab3b3d035b9bd3e37b31dc6c06fa39a5a947cb1dbc3aa1088c2a4f153c5",
+      "git_blob": "0c2248cfa37e08d6b0423175064f8837395b0632"
     },
     {
       "path": "socks5-traffic.py",
@@ -29,8 +29,8 @@
     },
     {
       "path": "tests/test_socks5_access_audit.py",
-      "sha256": "09f66b45babaeeb391dc0ada216ad36306c7171f0147ab395c97c24e8a53bd83",
-      "git_blob": "620ae14d55626ce0e87a91d2e989fdfcc9631e94"
+      "sha256": "04fbde6f61247fc88e1b55e949ade872986e63166ad6eb88d177555393b748b0",
+      "git_blob": "4343690b376995600a89cfe50c2df5ebea79c1bb"
     },
     {
       "path": "portbw.py",
