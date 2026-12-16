@@ -1,6 +1,8 @@
 """Quota reset with preserved 30-day cycle remains an installed, safe helper."""
 from pathlib import Path
 import re
+import os
+import tempfile
 import subprocess
 import unittest
 
@@ -52,11 +54,72 @@ class KeepCycleTest(unittest.TestCase):
         self.assertNotIn('systemctl stop wg', s)
         self.assertNotIn('source "$TEMP_META"', s)
 
+    @unittest.skipUnless(getattr(os, "geteuid", lambda: 1)() == 0, "requires root and nftables")
+    def test_real_quota_and_rebuild_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = INSTALLER.read_text()
+            def stage(name, text):
+                for folder in ("/usr/local", "/var/lib", "/etc/hysteria", "/run/hy2", "/var/log/hy2", "/root"):
+                    text = text.replace(folder, tmp + folder)
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text)
+            for name in ("common.sh", "quota-lib.sh"):
+                body = src.split("/"+name+"\" <<'EOF'\n", 1)[1].split("\nEOF\n", 1)[0]
+                stage("usr/local/lib/hy2/"+name, body)
+            stage("keep", HELPER.read_text())
+            (root / "root").mkdir()
+            subprocess.run(["unshare","-n","bash","-ec",KERNEL_CASE], cwd=root,
+                           env=dict(PATH=os.environ["PATH"]), check=True, timeout=40)
+
     def test_existing_reset_anchor_is_not_recomputed(self):
         source = HELPER.read_text(encoding="utf-8")
         self.assertEqual(source.count('NEXT="'), 1)
         self.assertEqual(source.count('INTERVAL="'), 1)
         self.assertIn('NEXT < EXPIRE', source)
+
+
+KERNEL_CASE = r'''
+set -eu
+source usr/local/lib/hy2/quota-lib.sh
+hy2_ensure_runtime_dirs
+port=43123
+now=$(date +%s)
+tag=hy2-temp-case
+q=$(hy2_quota_meta_file "$port")
+m=$(hy2_temp_meta_file "$tag")
+total=$((60*1024**3))
+hy2_write_meta "$m" TAG=$tag CREATE_EPOCH=$now EXPIRE_EPOCH=$((now+7200)) DURATION_SECONDS=7200 PORT=$port PQ_LIMIT_BYTES=$total
+hy2_pq_add_managed_port "$port" "$total" temp "$tag" 7200 "$((now+7200))"
+hy2_pq_unlock
+if HY2_EXPECT_INSTANCE=stale bash keep $port 0 --remaining; then exit 1; fi
+bash keep $port 0.0 --remaining
+test "$(hy2_pq_state $port)" = exhausted
+bash keep $port 11.63 --remaining
+test "$(hy2_pq_snapshot $port)" = "active|$total|51936892027|12487617413"
+hy2_meta_upsert "$q" RESET_INTERVAL_SECONDS 3600
+hy2_meta_upsert "$q" NEXT_RESET_EPOCH "$now"
+if bash keep $port 5 --remaining; then exit 1; fi
+test "$(hy2_meta_get "$q" LIMIT_BYTES)" = 12487617413
+hy2_meta_upsert "$q" NEXT_RESET_EPOCH "$((now+3600))"
+real=$(command -v nft)
+export real
+cat >nft <<'EOF'
+#!/bin/bash
+if [[ $1 == -f && $2 == *quota-rebuild* ]]; then
+  echo invalid-nft | "$real" -f -
+  exit 1
+fi
+exec "$real" "$@"
+EOF
+chmod +x nft
+if PATH="$PWD:$PATH" bash keep $port 5 --remaining; then exit 1; fi
+test "$(hy2_meta_get "$q" REBUILD_PENDING)" = 1
+hy2_pq_save_one "$q"
+test "$(hy2_meta_get "$q" REBUILD_PENDING)" = 0
+test "$(hy2_pq_state $port)" = active
+'''
 
 
 if __name__ == "__main__":

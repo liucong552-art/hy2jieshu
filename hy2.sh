@@ -3323,6 +3323,16 @@ hy2_ensure_runtime_dirs
 hy2_acquire_lock_fd 7 "${HY2_LOCK_DIR}/temp.lock" 120 "temp 锁繁忙"
 export HY2_TEMP_LOCK_HELD=1
 TEMP_META="$(hy2_temp_meta_by_port "$PORT")"
+if [[ -n "${HY2_EXPECT_INSTANCE:-}" && "$PORT" != 443 ]]; then
+  [[ -n "$TEMP_META" && -f "$TEMP_META" ]] || hy2_die "原节点已不存在"
+  actual="$(
+    for key in TAG CREATE_EPOCH INSTALL_EPOCH PORT MAIN_PORT PASSWORD MAIN_PASSWORD; do
+      [[ "$key" == TAG ]] || printf '\0'
+      printf '%s' "$(hy2_meta_get "$TEMP_META" "$key")"
+    done | sha256sum
+  )"
+  [[ "${HY2_EXPECT_INSTANCE:-}" == "${actual:0:32}" ]] || hy2_die "节点实例已变化，请重新选择"
+fi
 TEMP_TAG=""
 if [[ -n "$TEMP_META" ]]; then
   TEMP_TAG="$(hy2_meta_get "$TEMP_META" TAG)"
@@ -3369,7 +3379,7 @@ MODE="${3:-}"
 [[ "$PORT" =~ ^[0-9]{1,5}$ ]] && (( PORT >= 1 && PORT <= 65535 )) \
   || hy2_die "用法: pq_keepcycle.sh <临时端口> <新配额GiB>"
 [[ -n "$GIB" ]] || hy2_die "用法: pq_keepcycle.sh <临时端口> <新配额GiB>"
-if [[ "$MODE" == --remaining && "$GIB" == 0 ]]; then
+if [[ "$MODE" == --remaining && "$GIB" =~ ^0+(\.0+)?$ ]]; then
   BYTES=0
 else
   BYTES="$(hy2_parse_gib_to_bytes "$GIB")" || hy2_die "请输入有效的 GiB 数值"
@@ -3384,6 +3394,16 @@ fi
 hy2_pq_lock
 
 TEMP_META="$(hy2_temp_meta_by_port "$PORT")"
+if [[ -n "${HY2_EXPECT_INSTANCE:-}" && "$PORT" != 443 ]]; then
+  [[ -n "$TEMP_META" && -f "$TEMP_META" ]] || hy2_die "原节点已不存在"
+  actual="$(
+    for key in TAG CREATE_EPOCH INSTALL_EPOCH PORT MAIN_PORT PASSWORD MAIN_PASSWORD; do
+      [[ "$key" == TAG ]] || printf '\0'
+      printf '%s' "$(hy2_meta_get "$TEMP_META" "$key")"
+    done | sha256sum
+  )"
+  [[ "${HY2_EXPECT_INSTANCE:-}" == "${actual:0:32}" ]] || hy2_die "节点实例已变化，请重新选择"
+fi
 [[ -n "$TEMP_META" && -f "$TEMP_META" ]] || hy2_die "不是受管 HY2 临时节点"
 TAG="$(hy2_meta_get "$TEMP_META" TAG)"
 Q="$(hy2_quota_meta_file "$PORT")"
@@ -3415,6 +3435,9 @@ esac
 if ! (( (INTERVAL == 0 && NEXT == 0) || (INTERVAL > 0 && NEXT > 0) )); then
   hy2_die "重置周期字段不完整，拒绝修改"
 fi
+if (( INTERVAL > 0 && NEXT < EXPIRE && NEXT <= NOW )); then
+  hy2_die "重置已到期，请等待结算"
+fi
 TOTAL="$BYTES"
 USED=0
 RESET_EPOCH="$NOW"
@@ -3430,17 +3453,35 @@ chmod 700 "$BACKUP"
 cp -p -- "$Q" "$BACKUP/quota.env"
 cp -p -- "$TEMP_META" "$BACKUP/node.env"
 echo "原配额和节点数据备份：${BACKUP}"
+# Keep errexit active inside metadata helpers. An OR-list here suppresses it.
 (
   trap '' INT TERM HUP
+  trap 'echo "配额提交失败，保留备份，请检查 doctor/pq_audit.sh" >&2' ERR
+  if [[ "$MODE" != --remaining ]]; then
+    staged="$(mktemp "$TEMP_META.limit.XXXXXXXX")"
+    trap 'rm -f -- "$staged"' EXIT
+    cp -p -- "$TEMP_META" "$staged"
+    hy2_meta_upsert "$staged" PQ_LIMIT_BYTES "$TOTAL"
+    hy2_meta_upsert "$staged" PQ_GIB "$GIB"
+  fi
+  check_now="$(date +%s)"
+  (( check_now < EXPIRE && (NEXT == 0 || NEXT > check_now) )) || hy2_die "已到重置或到期边界"
   hy2_pq_write_meta "$PORT" "$TOTAL" "$USED" "$BYTES" temp "$TAG" "$DURATION" "$EXPIRE" \
     "$NEXT" "$INTERVAL" "$Q_CREATED" "$RESET_EPOCH" "$NOW" 1
-  hy2_pq_rebuild_port "$PORT" "$BYTES"
-  if [[ "$MODE" != --remaining ]]; then
-    hy2_meta_upsert "$TEMP_META" PQ_LIMIT_BYTES "$TOTAL"
-    hy2_meta_upsert "$TEMP_META" PQ_GIB "$GIB"
+  if [[ "$MODE" != --remaining ]] && ! mv -f -- "$staged" "$TEMP_META"; then
+    # No nft mutation yet. Restore the previous quota metadata atomically.
+    restore="$(mktemp "$Q.rollback.XXXXXXXX")"
+    cp -p -- "$BACKUP/quota.env" "$restore"
+    mv -f -- "$restore" "$Q"
+    hy2_die "节点写入失败，原配额已恢复"
   fi
+  hy2_pq_rebuild_port "$PORT" "$BYTES"
   hy2_meta_upsert "$Q" REBUILD_PENDING 0
-) || hy2_die "重设失败；保留备份和待重建标记，请检查 doctor/pq_audit.sh"
+  case "$(hy2_pq_state "$PORT")" in
+    active|exhausted) ;;
+    *) hy2_meta_upsert "$Q" REBUILD_PENDING 1; hy2_die "内核配额核验失败，待恢复" ;;
+  esac
+)
 echo "✅ 端口 ${PORT} 总配额 $(hy2_human_bytes "$TOTAL")，本期剩余 $(hy2_human_bytes "$BYTES")"
 if (( INTERVAL > 0 && NEXT < EXPIRE )); then
   TZ=Asia/Shanghai date -d "@$NEXT" "+下次自动重置（北京时间）：%F %T"
@@ -3466,6 +3507,16 @@ hy2_ensure_runtime_dirs
 hy2_acquire_lock_fd 7 "${HY2_LOCK_DIR}/temp.lock" 120 "temp 锁繁忙"
 export HY2_TEMP_LOCK_HELD=1
 TEMP_META="$(hy2_temp_meta_by_port "$PORT")"
+if [[ -n "${HY2_EXPECT_INSTANCE:-}" && "$PORT" != 443 ]]; then
+  [[ -n "$TEMP_META" && -f "$TEMP_META" ]] || hy2_die "原节点已不存在"
+  actual="$(
+    for key in TAG CREATE_EPOCH INSTALL_EPOCH PORT MAIN_PORT PASSWORD MAIN_PASSWORD; do
+      [[ "$key" == TAG ]] || printf '\0'
+      printf '%s' "$(hy2_meta_get "$TEMP_META" "$key")"
+    done | sha256sum
+  )"
+  [[ "${HY2_EXPECT_INSTANCE:-}" == "${actual:0:32}" ]] || hy2_die "节点实例已变化，请重新选择"
+fi
 TEMP_TAG=""
 OLD_PQ_GIB=""
 OLD_PQ_LIMIT_BYTES=""
