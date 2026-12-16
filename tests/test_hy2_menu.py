@@ -69,7 +69,7 @@ class MenuTests(unittest.TestCase):
             (MENU, "choose_number", "c40c6e87c549ce3b82632669a8df4aa527836f8c4721ca45ee9fec4388851dd5"),
             (MENU, "submenu", "8beae6c7df6f06d9a51f178b83e2fc68de938938b847722a7e073bd7f92a7291"),
             (MENU, "confirm", "b63e1de9b6a2c69791f8f3088542e330bf548f07413c9c3654023342b693e784"),
-            (MENU, "auto_limit_options", "4fbe123da227ffd62134657ce85248c8f7d874869ac3501b54982a46c77de100"),
+            (MENU, "auto_limit_options", "c458bea051a1eec8906610b6fa72bd2ca2726e0bb074468832acda942a1d9217"),
             (MENU, "live_limit", "7c9258108e01a1ccb514e4722b9526c81483024fc993e8f86e28b57046d3971b"),
             (VIEWS, "timestamp", "1d9de7396ee0b6f1528919d4abfc1dc4ecf57af8060cc82316f3cbca35d62966"),
             (VIEWS, "wrap_line", "11fe24982587397ac7c85f4df50573a63e299299a60d2abe409a8922469f9e76"),
@@ -77,7 +77,7 @@ class MenuTests(unittest.TestCase):
             (VIEWS, "render_wg", "940fb8c8913ae0c640debe5f5227c23fd4604c94818e4b1fc902a027fe152412"),
             (VIEWS, "render_limit_status", "e896e7141ffc8a73f02ec535c585bff5341e18d387b1581ca0f0033cb94f0177"),
             (VIEWS, "render_limit_summary", "d447fb3f604856a093c116ed178cdd76ef5e79a588c4dc1d4e6d21f618c3fb5c"),
-            (VIEWS, "socks_detail", "6deb4a13330f9e88bde1c82014b61a609bedf503e64ba01399ea730368fc4e6b"),
+            (VIEWS, "socks_detail", "132b308b3f030263d4c1b7de692249f3f63895493aafa2662aa74271d9b09125"),
         )
         for namespace, name, expected in originals:
             with self.subTest(function=name):
@@ -257,8 +257,8 @@ class MenuTests(unittest.TestCase):
             ("Unknown type", node("HY2", 52104, meta={"LANDING": "unknown"})),
         ]
         apply = Mock()
-        expected = ("--up", "40", "--down", "40", "--trigger", "100", "--after", "60s",
-                    "--auto-up", "18", "--auto-down", "18", "--hold", "120s", "--cooldown", "0s")
+        expected = ("--up", "50", "--down", "50", "--trigger", "80", "--after", "60s",
+                    "--auto-up", "20", "--auto-down", "20", "--hold", "120s", "--cooldown", "0s")
         with patch.dict(MENU, {"node_rows": Mock(return_value=nodes), "owned_command": apply}):
             output, prompts = self.simulate(lambda: MENU["batch_limit"](app),
                                             ["1", "1", "y", "2", "1", "y", "3", "1", "y", "5"])

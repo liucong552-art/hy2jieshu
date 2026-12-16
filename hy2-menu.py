@@ -1,4 +1,4 @@
-"""Chinese menu from jieshu bccc7a5d1f624aa93ec957ef7b63476d7be7e119 with HY2 commands."""
+"""Chinese menu from jieshu df291e0794354e0759e1fbc9257bf419ca43d1eb with HY2 commands."""
 import argparse
 import base64
 from collections import Counter
@@ -263,6 +263,10 @@ def create_selected_node(api, path, templates, selected):
         env["PQ_GIB"] = spec["quota"]
     if spec["kind"] == "socks5":
         args = ["socks5", "add"]
+        if operation == "new" and confirm("自定义连接限制？默认用户并发及新建速率关闭，节点最大 512"):
+            spec["limits"] = edit_connections(api)
+        if "limits" in spec:
+            args += limit_flags(spec["limits"])
         if fixed:
             args += ["--port", fixed]
         if confirm("指定 SOCKS5 公网地址和端口映射？"):
@@ -657,11 +661,11 @@ def firewall_action(api, operation, label, selected_port, node):
         dispatch(api, p, target, dict(env, **plan), operation, addresses)
 
 
-def auto_limit_options(api, *, after="45s", previous=None):
+def auto_limit_options(api, *, previous=None):
     parameters = (
-        ("up", "基础上传 Mbps", "40"), ("down", "基础下载 Mbps", "40"),
-        ("trigger", "触发阈值百分比", "100"), ("after", "连续触发时长（秒填 s，分钟填 m）", after),
-        ("auto-up", "降档上传 Mbps", "18"), ("auto-down", "降档下载 Mbps", "18"),
+        ("up", "基础上传 Mbps", "50"), ("down", "基础下载 Mbps", "50"),
+        ("trigger", "触发阈值百分比", "80"), ("after", "触发时长（秒填 s，分钟填 m）", "60s"),
+        ("auto-up", "降档上传 Mbps", "20"), ("auto-down", "降档下载 Mbps", "20"),
         ("hold", "保护时长（如 120s）", "120s"), ("cooldown", "冷却时长（如 0s）", "0s"),
     )
     if previous and previous.get("auto"):
@@ -671,6 +675,7 @@ def auto_limit_options(api, *, after="45s", previous=None):
         values.update({key: f"{auto[key]}s" for key in ("after", "hold", "cooldown")})
         values["trigger"] = f"{auto['trigger_bp']/100:g}"
         return {key: field(label, values[key]) for key, label, _ in parameters}
+    print("默认：基础 ↑50 ↓50 Mbps，80% 累计 60 秒，降至 ↑20 ↓20 Mbps，保护 120 秒，冷却 0 秒。")
     profile = choose("自动限速参数", [("使用默认值", "default"), ("自定义", "custom")])
     if not profile:
         return None
@@ -738,6 +743,33 @@ def batch_limit(api):
             print(f"未完成：{error}")
 
 
+def select_batch_targets(targets, before, policy_owner):
+    fresh, owned, independent, unknown = [], [], [], []
+    for node in targets:
+        p = node["port"]
+        if p not in before:
+            fresh.append(node)
+            continue
+        owner = policy_owner(before[p])
+        expected = node["meta"].get("PORTBW_OWNER") if node["kind"] == "hy2" else node.get("instance")
+        if owner == "-":
+            independent.append(p)
+        elif owner == expected and re.fullmatch("[0-9a-f]{32}", owner or ""):
+            owned.append(node)
+        else:
+            unknown.append(p)
+    print(f"未限速 {len(fresh)}，已有专属 {len(owned)}，跳过独立 {len(independent)}，跳过异常 {len(unknown)}")
+    for label, group in (("独立", independent), ("异常", unknown)):
+        if group:
+            print(label + "端口：" + "、".join(map(str, group)))
+    if not owned:
+        return fresh
+    print("已有专属端口：" + "、".join(str(n["port"]) for n in owned))
+    mode = choose("批量范围", [("仅设置未限速节点（推荐）", "new"),
+                              ("同时替换已有专属限速（含自定义）", "replace")])
+    return fresh + owned if mode == "replace" else fresh if mode == "new" else []
+
+
 def batch_limit_action(api, action):
     if action == "clear":
         clear_group(api, HELPER["read_policies"](), "limit")
@@ -760,13 +792,13 @@ def batch_limit_action(api, action):
         print(f"没有可选的{BATCH_LIMIT_TYPES[action]}。")
         return
     before = HELPER["read_policies"]()
-    conflicts = [n["port"] for n in targets if n["port"] in before and HELPER["policy_owner"](before[n["port"]])
-                 != (n["meta"].get("PORTBW_OWNER") if n["kind"] == "hy2" else n.get("instance"))]
-    print(f"节点专属 {len(ports)} 个，独立或异常策略拒绝覆盖 {len(conflicts)} 个：" + "、".join(conflicts))
-    if conflicts:
-        raise api.Failure("该批次存在限速归属冲突，未应用。")
-    options = auto_limit_options(api, after="60s")
-    if options is None or not confirm("为以下端口设置自动限速并重设其限速状态？"
+    targets = select_batch_targets(targets, before, HELPER["policy_owner"])
+    if not targets:
+        print("没有可应用的端口，未修改。")
+        return
+    ports = [int(n["port"]) for n in targets]
+    options = auto_limit_options(api)
+    if options is None or not confirm("为以下端口设置自动限速（参数变化时重设计时）？"
                                           + "、".join(map(str, sorted(ports)))):
         return
     args = auto_limit_args(options)
@@ -864,6 +896,46 @@ def manage_node(api, node):
             print(f"未完成：{error}")
 
 
+LIMIT_FIELDS = (("connections", "用户并发（0 关闭）", 0, 2048),
+                ("connection_rate", "每60秒新建连接（0 关闭）", 0, 4095),
+                ("maxconn", "节点最大连接数", 1, 4096))
+
+
+def limit_flags(values):
+    return ["--connections", str(values["connections"]), "--rate", str(values["connection_rate"]),
+            "--maxconn", str(values["maxconn"])]
+
+
+def edit_connections(api, previous=None):
+    values = dict(previous or {"connections": 0, "connection_rate": 0, "maxconn": 512})
+    for k, label, low, high in LIMIT_FIELDS:
+        values[k] = int(integer(api, label, low, high, default=str(values[k])))
+    if values["connections"] > values["maxconn"]:
+        raise api.Failure("用户并发不能高于节点最大连接数")
+    return values
+
+
+def connection_limits(api, execute, ref, confirm_change):
+    data = json.loads(execute("socks5", "limits", ref, capture=True))
+    old = {k: data[k] for k, *_ in LIMIT_FIELDS}
+    def summary(values):
+        return " / ".join(str(values[k] or "关闭") for k, *_ in LIMIT_FIELDS)
+    print("配置值（用户并发 / 每60秒新建 / 节点最大）：" + summary(old))
+    if data["pending"] or data["override"]:
+        print("有待恢复事务或服务覆盖，实际限制可能不同，请先核实。")
+        return
+    mode = choose("连接限制", [("修改参数（回车保留原值）", "edit"), ("恢复默认：关闭 / 关闭 / 512", "reset")])
+    if not mode:
+        return
+    new = edit_connections(api, old) if mode == "edit" else dict(connections=0, connection_rate=0, maxconn=512)
+    if new == old:
+        print("配置未变，无需重启。")
+        return
+    if confirm_change(f"{summary(old)} → {summary(new)}，仅重启此运行中的节点并断开现有连接，确认？"):
+        execute("socks5", "limits-set", ref, *limit_flags(new), "--confirm",
+                env={"JIESHU_EXPECT_LIMITS": json.dumps(old)})
+
+
 def node_action(api, node):
     p, name, socks = node["port"], node["id"], node["kind"] == "socks5"
     owner = node.get("instance")
@@ -873,6 +945,8 @@ def node_action(api, node):
     def execute(*args, env=None, **kwargs):
         if not socks and args[0] in ("pq_add.sh", "pq_del.sh", "pq_keepcycle.sh", "ip_set.sh", "ip_del.sh"):
             DATA["check_hy2_identity"](api, node)
+            if not node["main"] and args[0].startswith("pq_"):
+                scope["HY2_EXPECT_INSTANCE"] = owner
         return api.run(*args, env={**(env or {}), **scope}, **kwargs)
 
     actions = [("查看详情", "show"), ("查看连接链接", "link"),
@@ -892,6 +966,8 @@ def node_action(api, node):
                         ("修改本期剩余流量", "quota-remaining"), ("删除节点", "delete")])
         if not socks:
             actions.append(("重设总配额并保留周期", "quota-reset"))
+    if socks:
+        actions.append(("SOCKS5 连接限制", "limits"))
     action = choose(f"管理 {name} · {p}", actions)
     if action is None:
         return False
@@ -902,7 +978,9 @@ def node_action(api, node):
             return False
     else:
         DATA["check_hy2_identity"](api, node)
-    if action == "connections":
+    if action == "limits":
+        connection_limits(api, execute, ref, confirm)
+    elif action == "connections":
         if socks:
             report = execute("ss", "-Htn", "state", "established", f"( sport = :{p} )", capture=True)
             VIEWS["tcp_connections"](report, p)
