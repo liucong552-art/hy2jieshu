@@ -234,7 +234,7 @@ def create_selected_node(api, path, templates, selected):
     while fixed:
         check = (json.loads(api.run(POLICY, "inspect", fixed, capture=True))
                  if Path(POLICY).is_file() else {"reasons": [], "keep": False})
-        if any(n["port"] == fixed for n in DATA["hy2_records"](api)):
+        if "HY2 节点" not in check["reasons"] and any(n["port"] == fixed for n in DATA["hy2_records"](api)):
             check = {"reasons": [*check["reasons"], "HY2 节点"], "keep": False}
         if not check["reasons"]:
             break

@@ -976,7 +976,28 @@ hy2_temp_meta_by_port() {
 }
 
 hy2_collect_used_ports() {
-  ss -lunH 2>/dev/null | awk '{print $4}' | sed -nE 's/.*:([0-9]+)$/\1/p'
+  local first="$1" last="$2" helper=/usr/local/lib/jieshu-portstate.py meta cfg
+  # SOCKS5 installs the shared inventory. Its check preserves only explicitly
+  # selected independent policies, never an existing listener or node.
+  if [[ -f "$helper" ]]; then
+    if (( first == last )); then
+      python3 -I "$helper" check "$first" || return 1
+    else
+      python3 -I "$helper" blocked || return 1
+    fi
+  else
+    if compgen -G '/var/lib/socks5-manager/nodes/*.json' >/dev/null; then
+      echo "发现 SOCKS5 节点但缺少端口检查工具，请先修复 SOCKS5 组件" >&2
+      return 1
+    fi
+    # Standalone HY2 has no shared helper. ss adds the protocol column
+    # when listing both TCP and UDP, so the local address is field 5.
+    ss -H -lntu | awk '{
+      p=$5; sub(/^.*:/, "", p)
+      if (p ~ /^[0-9]+$/) print p
+      else if (p != "*") exit 1
+    }' || return 1
+  fi
   for meta in "$HY2_TEMP_STATE_DIR"/*.env "$HY2_QUOTA_STATE_DIR"/*.env "$HY2_IPLIMIT_STATE_DIR"/*.env; do
     [[ -f "$meta" ]] || continue
     hy2_meta_get "$meta" PORT || true
@@ -3126,6 +3147,54 @@ HOOK
   chmod 755 "${HY2_RENEW_HOOK}"
 }
 
+# The menu holds the same temp.lock while registering a node-owned policy.
+# Never infer ownership from a port number or from policies.json alone.
+previous_main_identity() {
+  python3 - "$HY2_MAIN_STATE_FILE" "$HY2_MAIN_PASSWORD_FILE" "$1" "${ROTATE_CREDENTIALS:-0}" <<'PY'
+import json
+from pathlib import Path
+import re
+import sys
+
+state, password = map(Path, sys.argv[1:3])
+port, rotate = sys.argv[3:]
+try:
+    lines = state.read_text(encoding="utf-8").splitlines()
+except FileNotFoundError:
+    sys.exit(0)
+old = {}
+for line in lines:
+    key, sep, value = line.partition("=")
+    if sep and key in ("MAIN_PORT", "MAIN_PASSWORD", "INSTALL_EPOCH", "PORTBW_OWNER"):
+        if key in old:
+            sys.exit("主节点身份或限速归属字段重复")
+        old[key] = value
+
+epoch = old.get("INSTALL_EPOCH", "")
+same = (rotate == "0" and old.get("MAIN_PORT") == port
+        and re.fullmatch(r"[1-9][0-9]{0,17}", epoch)
+        and old.get("MAIN_PASSWORD") and password.is_file()
+        and old["MAIN_PASSWORD"] == password.read_text(encoding="utf-8").rstrip("\r\n"))
+owner = old.get("PORTBW_OWNER")
+if owner is not None:
+    if not re.fullmatch(r"[0-9a-f]{32}", owner):
+        sys.exit("主节点 PORTBW_OWNER 无效")
+    try:
+        config = json.loads(Path("/var/lib/portbw-tbf/policies.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        config = {"version": 1, "ports": {}}
+    if not isinstance(config, dict) or config.get("version") != 1 or not isinstance(config.get("ports"), dict):
+        sys.exit("无法核对主节点限速配置")
+    policy = config["ports"].get(old.get("MAIN_PORT"), {})
+    if not isinstance(policy, dict) or ("owner" in policy and policy["owner"] != owner):
+        sys.exit("主节点限速归属不匹配")
+    if not same and "owner" in policy:
+        sys.exit("主节点身份将变化，请先核对并解除原节点专属限速")
+if same:
+    print(epoch, owner or "")
+PY
+}
+
 main() {
   local hysteria_version_explicit="${HYSTERIA_VERSION+x}"
   local hysteria_version_override="${HYSTERIA_VERSION:-}"
@@ -3155,6 +3224,14 @@ main() {
     HYSTERIA_LOCAL_BINARY="$hysteria_local_override"
     [[ -z "$HYSTERIA_LOCAL_BINARY" ]] || HYSTERIA_FORCE_UPDATE=1
   fi
+  local main_port previous install_epoch portbw_owner
+  main_port="$(hy2_parse_port_from_listen "$HY_LISTEN" || true)"
+  [[ "$main_port" =~ ^[0-9]+$ ]] || hy2_die "HY_LISTEN 非法：$HY_LISTEN"
+  (( main_port == 443 )) || hy2_die "主节点必须监听 443"
+  [[ "$HY_LISTEN" == "0.0.0.0:443" ]] \
+    || hy2_die "主节点必须固定为 IPv4 监听：HY_LISTEN=0.0.0.0:443"
+  previous="$(previous_main_identity "$main_port")" || hy2_die "主节点身份或限速归属核验失败，保留原配置"
+  read -r install_epoch portbw_owner <<<"$previous"
   begin_transaction
 
   : "${HY2_TLS_MODE:=acme}"
@@ -3212,7 +3289,7 @@ main() {
   echo
   echo "=== 3. 校验 TLS 证书 ==="
 
-  local crt key main_port password_tmp
+  local crt key password_tmp
   mapfile -t certs < <(hy2_main_cert_paths "$HY_DOMAIN")
   crt="${certs[0]}"
   key="${certs[1]}"
@@ -3232,12 +3309,6 @@ main() {
   local main_password
   main_password="$(tr -d '\r\n' < "$HY2_MAIN_PASSWORD_FILE")"
   [[ -n "$main_password" ]] || hy2_die "主节点密码生成失败"
-
-  main_port="$(hy2_parse_port_from_listen "$HY_LISTEN" || true)"
-  [[ "$main_port" =~ ^[0-9]+$ ]] || hy2_die "HY_LISTEN 非法：$HY_LISTEN"
-  (( main_port == 443 )) || hy2_die "主节点必须监听 443"
-  [[ "$HY_LISTEN" == "0.0.0.0:443" ]] \
-    || hy2_die "主节点必须固定为 IPv4 监听：HY_LISTEN=0.0.0.0:443"
 
   echo
   echo "=== 4. 写入主节点配置与 systemd ==="
@@ -3262,7 +3333,8 @@ main() {
     "TLS_KEY=${key}" \
     "MAIN_PASSWORD_FILE=${HY2_MAIN_PASSWORD_FILE}" \
     "MAIN_PASSWORD=${main_password}" \
-    "INSTALL_EPOCH=$(date +%s)"
+    "INSTALL_EPOCH=${install_epoch:-$(date +%s)}" \
+    ${portbw_owner:+"PORTBW_OWNER=${portbw_owner}"}
 
   systemctl daemon-reload
   systemctl enable hy2.service >/dev/null 2>&1 || true
@@ -4835,11 +4907,18 @@ validate_full_state() {
 
 declare -A FAILED_PORTS=()
 ATTEMPT=0
+mkdir -p /run/lock
 while (( ATTEMPT < MAX_START_RETRIES )); do
   ATTEMPT=$((ATTEMPT + 1))
-  mapfile -t USED_PORTS < <(hy2_collect_used_ports | awk '/^[0-9]+$/ {print}' | sort -n -u)
+  # Match the shared SOCKS5 allocator's lock until the new .env is visible.
+  hy2_acquire_lock_fd 6 /run/lock/jieshu-ports.lock 15 "端口管理锁繁忙，请重试"
+  used_ports="$(hy2_collect_used_ports "$PORT_START" "$PORT_END")" || hy2_die "无法确认端口占用状态"
   declare -A USED=()
-  for p in "${USED_PORTS[@]}"; do USED["$p"]=1; done
+  while IFS= read -r p; do
+    [[ -z "$p" ]] && continue
+    [[ "$p" =~ ^[0-9]{1,5}$ ]] || hy2_die "端口状态异常"
+    USED["$p"]=1
+  done <<<"$used_ports"
   for p in "${!FAILED_PORTS[@]}"; do USED["$p"]=1; done
 
   PORT=""
@@ -4881,6 +4960,7 @@ while (( ATTEMPT < MAX_START_RETRIES )); do
       "HANDSHAKE_MAX=${HANDSHAKE_MAX}" )
   fi
   hy2_write_meta "$META" "${META_LINES[@]}"
+  exec 6>&-
 
   hy2_write_temp_unit "$TAG" "$CFG" "$LANDING" "$WG_IF"
   if command -v systemd-analyze >/dev/null 2>&1 \
